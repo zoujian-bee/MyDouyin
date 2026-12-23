@@ -209,7 +209,8 @@ final class PlaybackEngine: NSObject {
     /// Keeps the sound going when the app leaves the screen or the phone locks (听抖音 / 后台听视频);
     /// otherwise iOS pauses a video player in the background.
     var continuesInBackground: Bool {
-        get { player.audiovisualBackgroundPlaybackPolicy == .continuesIfPossible }
+        // While AirPlay casting to a TV, playback must also survive app-switch / lock screen.
+        get { player.audiovisualBackgroundPlaybackPolicy == .continuesIfPossible || player.isExternalPlaybackActive }
         set {
             player.audiovisualBackgroundPlaybackPolicy = newValue ? .continuesIfPossible : .automatic
             updateBackgroundPlaybackRegistration()
@@ -238,6 +239,9 @@ final class PlaybackEngine: NSObject {
     ) -> Bool {
         !continuesInBackground && !isPiPActive
     }
+
+    /// True while AirPlay casting to an external screen (TV).
+    var isCasting: Bool { player.isExternalPlaybackActive }
 
     /// Exposes the underlying AVPlayer's live pause state for lifecycle regression tests.
     var isAVPlayerPaused: Bool {
@@ -281,6 +285,9 @@ final class PlaybackEngine: NSObject {
         self.rate = PlaybackMath.clampedRate(store.settings.defaultSpeed)
         super.init()
         player.automaticallyWaitsToMinimizeStalling = true
+        // AirPlay casting to a TV; keep playing on the TV while the phone does other things.
+        player.allowsExternalPlayback = true
+        player.usesExternalPlaybackWhileExternalScreenIsActive = true
         videoView.playerLayer.player = player
         videoView.playerLayer.videoGravity = .resizeAspect
         observations = [
@@ -289,6 +296,15 @@ final class PlaybackEngine: NSObject {
             },
             videoView.playerLayer.observe(\.isReadyForDisplay) { [weak self] _, _ in
                 Task { @MainActor in self?.syncPlayerStatus() }
+            },
+            player.observe(\.isExternalPlaybackActive) { [weak self] player, _ in
+                Task { @MainActor in
+                    guard let self, player.isExternalPlaybackActive else { return }
+                    // Casting started: background/lock must not pause the TV playback.
+                    self.player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+                    Self.activateAudioSession(mode: .moviePlayback)
+                    self.updateBackgroundPlaybackRegistration()
+                }
             },
         ]
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 2), queue: .main) { [weak self] _ in
@@ -581,6 +597,7 @@ final class PlaybackEngine: NSObject {
         resourceLoader = loader
 
         let item = AVPlayerItem(asset: asset)
+        item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
         if isLive {
             // Let AVPlayer manage its own live buffer window (matching macOS live_darwin.go).
             // Forcing a large forward buffer fights short-fragment (400ms) FLV-fMP4 playlists.
