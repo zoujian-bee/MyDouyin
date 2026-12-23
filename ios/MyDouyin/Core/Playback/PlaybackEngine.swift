@@ -120,6 +120,8 @@ final class PlaybackEngine: NSObject {
 
     let videoView = PlayerVideoView()
     var onStateChange: ((PlaybackState) -> Void)?
+    /// External playback (AirPlay) started/ended; feed pool releases warm slots on start.
+    var onCastingChanged: ((Bool) -> Void)?
     /// The stream ended, or reached the outro the core marked.
     var onEnded: (() -> Void)?
     /// Called when the user taps restore on a Picture in Picture window.
@@ -198,6 +200,8 @@ final class PlaybackEngine: NSObject {
     }
 
     private var userMuted = false
+    private var wantsBackgroundPlayback = false
+    private var isRebuildingForCast = false
     var isMuted: Bool {
         get { player.isMuted }
         set {
@@ -210,9 +214,11 @@ final class PlaybackEngine: NSObject {
     /// otherwise iOS pauses a video player in the background.
     var continuesInBackground: Bool {
         // While AirPlay casting to a TV, playback must also survive app-switch / lock screen.
-        get { player.audiovisualBackgroundPlaybackPolicy == .continuesIfPossible || player.isExternalPlaybackActive }
+        get { wantsBackgroundPlayback || player.isExternalPlaybackActive }
         set {
-            player.audiovisualBackgroundPlaybackPolicy = newValue ? .continuesIfPossible : .automatic
+            wantsBackgroundPlayback = newValue
+            player.audiovisualBackgroundPlaybackPolicy =
+                (newValue || player.isExternalPlaybackActive) ? .continuesIfPossible : .automatic
             updateBackgroundPlaybackRegistration()
         }
     }
@@ -242,6 +248,11 @@ final class PlaybackEngine: NSObject {
 
     /// True while AirPlay casting to an external screen (TV).
     var isCasting: Bool { player.isExternalPlaybackActive }
+
+    /// AirPlay route selected (earlier than isExternalPlaybackActive).
+    var isAirPlayRouteSelected: Bool {
+        AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .airPlay }
+    }
 
     /// Whether this player may take the AirPlay route. In a feed pool only the
     /// active player may: warm/parked players with external playback enabled
@@ -307,11 +318,27 @@ final class PlaybackEngine: NSObject {
             },
             player.observe(\.isExternalPlaybackActive) { [weak self] player, _ in
                 Task { @MainActor in
-                    guard let self, player.isExternalPlaybackActive else { return }
-                    // Casting started: background/lock must not pause the TV playback.
-                    self.player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
-                    Self.activateAudioSession(mode: .moviePlayback)
-                    self.updateBackgroundPlaybackRegistration()
+                    guard let self else { return }
+                    if player.isExternalPlaybackActive {
+                        // Casting started: background/lock must not pause the TV playback.
+                        self.player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+                        Self.activateAudioSession(mode: .moviePlayback)
+                        self.updateBackgroundPlaybackRegistration()
+                        self.rebuildForCastingIfNeeded()
+                        self.onCastingChanged?(true)
+                    } else {
+                        self.player.audiovisualBackgroundPlaybackPolicy =
+                            self.wantsBackgroundPlayback ? .continuesIfPossible : .automatic
+                        self.updateBackgroundPlaybackRegistration()
+                        // Item rebuild briefly reports false; delay the end notice.
+                        Task { @MainActor [weak self] in
+                            try? await Task.sleepCompat(milliseconds: 500)
+                            guard let self,
+                                  !self.player.isExternalPlaybackActive,
+                                  !self.isAirPlayRouteSelected else { return }
+                            self.onCastingChanged?(false)
+                        }
+                    }
                 }
             },
         ]
@@ -338,7 +365,9 @@ final class PlaybackEngine: NSObject {
 
     private func updateBackgroundPlaybackRegistration() {
         let id = ObjectIdentifier(self)
-        if continuesInBackground && state.isPlaying && state.session != nil {
+        // While casting, keep the core alive even when paused/buffering:
+        // suspending it cuts the stream the TV is pulling through the phone.
+        if (continuesInBackground && state.isPlaying || player.isExternalPlaybackActive) && state.session != nil {
             Self.backgroundActiveIDs.insert(id)
         } else {
             Self.backgroundActiveIDs.remove(id)
@@ -595,7 +624,9 @@ final class PlaybackEngine: NSObject {
             isHLS: isHLS
         )
 
-        let shouldBypass = store.loopbackProxyIntercepted || forceBypassNextAttempt
+        // Never wrap a castable stream in the custom scheme: the TV cannot resolve it.
+        let airPlay = isAirPlayRouteSelected || player.isExternalPlaybackActive
+        let shouldBypass = !airPlay && (store.loopbackProxyIntercepted || forceBypassNextAttempt)
         let (asset, loader) = LoopbackAssetResourceLoader.makeAsset(
             for: url,
             headers: session.headers,
@@ -1027,13 +1058,29 @@ final class PlaybackEngine: NSObject {
         }
     }
 
+    /// If the current item uses the custom-scheme loader, rebuild it as a real
+    /// LAN http URL once AirPlay is selected so the TV can pull the stream.
+    private func rebuildForCastingIfNeeded() {
+        guard !isRebuildingForCast, !isRecoveringNow else { return }
+        guard isAirPlayRouteSelected || player.isExternalPlaybackActive else { return }
+        guard resourceLoader != nil, let session = state.session else { return }
+        let position = currentSeconds
+        isRebuildingForCast = true
+        defer { isRebuildingForCast = false }
+        forceBypassNextAttempt = false
+        attach(session, startAt: position > 1 ? Int(position) : pendingStartSec)
+    }
+
     private func handleAudioRouteChange(reasonRaw: UInt?) {
         guard let reasonRaw,
-              let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw),
-              reason == .oldDeviceUnavailable else {
+              let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw) else {
             return
         }
-        pause()
+        if reason == .oldDeviceUnavailable {
+            pause()
+            return
+        }
+        rebuildForCastingIfNeeded()
     }
 
     private func handleMediaServicesReset() {
