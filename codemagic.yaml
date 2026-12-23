@@ -1,0 +1,21 @@
+workflows:
+  ios-ipa:
+    name: iOS IPA unsigned
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Install Go
+        script: |
+          GO_VERSION=1.27.3
+          curl -fsSL https://go.dev/dl/go${GO_VERSION}.darwin-arm64.tar.gz -o /tmp/go.tgz
+          sudo rm -rf /usr/local/go
+          sudo tar -C /usr/local -xzf /tmp/go.tgz
+          /usr/local/go/bin/go version
+      - name: Build unsigned IPA
+        script: |
+          export PATH=/usr/local/go/bin:$PATH
+          ./scripts/build-ios-ipa.sh --out "$CM_BUILD_DIR/build/ios-ipa"
+    artifacts:
+      - build/ios-ipa/*.ipa
