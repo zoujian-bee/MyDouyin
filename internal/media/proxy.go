@@ -1915,9 +1915,17 @@ func registerCore(ctx context.Context, source string, opts StreamOptions, vod bo
 	return localProxy.registerOptions(ctx, source, opts, vod)
 }
 
+// cgnatNet is 100.64.0.0/10 (RFC 6598 shared address space). Some home
+// routers / ISP CPE assign it on the LAN; net.IP.IsPrivate does not cover
+// it, so LAN checks must test the CIDR explicitly.
+var cgnatNet = &net.IPNet{IP: net.IPv4(100, 64, 0, 0), Mask: net.CIDRMask(10, 32)}
+
+func isLANIP(ip net.IP) bool {
+	return ip != nil && (ip.IsPrivate() || cgnatNet.Contains(ip))
+}
+
 func isPrivateLANIP(ip string) bool {
-	parsed := net.ParseIP(ip)
-	return parsed != nil && parsed.IsPrivate()
+	return isLANIP(net.ParseIP(ip))
 }
 
 // wifiIP returns the IPv4 address of the Wi-Fi interface (en0 on iOS).
@@ -1944,7 +1952,7 @@ func wifiIP() (string, error) {
 			case *net.IPAddr:
 				ip = v.IP
 			}
-			if ip4 := ip.To4(); ip4 != nil && ip4.IsPrivate() {
+			if ip4 := ip.To4(); ip4 != nil && isLANIP(ip4) {
 				return ip4.String(), nil
 			}
 		}
@@ -2763,7 +2771,7 @@ func (p *streamProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ip := net.ParseIP(host)
-		if ip == nil || !(ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast()) {
+		if ip == nil || !(isLANIP(ip) || ip.IsLoopback() || ip.IsLinkLocalUnicast()) {
 			http.NotFound(w, r)
 			return
 		}
