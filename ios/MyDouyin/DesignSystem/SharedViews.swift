@@ -242,6 +242,8 @@ final class ToastPresenter {
         pill.layer.borderWidth = 1.0 / UIScreen.main.scale
         pill.layer.borderColor = Theme.hairlineStrong.resolvedColor(with: window.traitCollection).cgColor
         pill.translatesAutoresizingMaskIntoConstraints = false
+        // A toast must never swallow taps (it sits over e.g. the comments expand-replies row).
+        pill.isUserInteractionEnabled = false
         pill.alpha = 0
         pill.transform = CGAffineTransform(translationX: 0, y: 12)
 
