@@ -213,7 +213,8 @@ final class FeedPlayerPool {
         for slot in slots {
             slot.engine.setTemporaryBoostRate(nil)
             if slot === activeSlot {
-                slot.engine.pause()
+                // AirPlay casting keeps playing on the TV when leaving the feed.
+                if !slot.engine.isCasting { slot.engine.pause() }
             } else if slot.pageIndex != nil {
                 slot.engine.pauseForPool()
             }

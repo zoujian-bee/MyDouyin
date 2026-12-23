@@ -456,6 +456,14 @@ final class ShortFeedViewController: UIViewController {
         setupCollectionView()
         setupTopHUD()
         setupFloatingOverlays()
+        let castButton = makeAirPlayCastButton()
+        view.addSubview(castButton)
+        NSLayoutConstraint.activate([
+            castButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 52),
+            castButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            castButton.widthAnchor.constraint(equalToConstant: 36),
+            castButton.heightAnchor.constraint(equalToConstant: 36),
+        ])
         setupFeedGestures()
         updateTopHUDForCurrentPage()
         updateCleanScreenChrome(animated: false)

@@ -441,6 +441,14 @@ final class LongPlayerViewController: UIViewController {
 
         setupStage()
         setupPortraitDetailPanel()
+        let castButton = makeAirPlayCastButton()
+        view.addSubview(castButton)
+        NSLayoutConstraint.activate([
+            castButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+            castButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            castButton.widthAnchor.constraint(equalToConstant: 36),
+            castButton.heightAnchor.constraint(equalToConstant: 36),
+        ])
         setupSlideBackGesture()
         applyOrientationLayout(for: view.bounds.size)
         refreshStageContent()
