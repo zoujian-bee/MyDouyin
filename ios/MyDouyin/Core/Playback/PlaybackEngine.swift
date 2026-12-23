@@ -243,6 +243,14 @@ final class PlaybackEngine: NSObject {
     /// True while AirPlay casting to an external screen (TV).
     var isCasting: Bool { player.isExternalPlaybackActive }
 
+    /// Whether this player may take the AirPlay route. In a feed pool only the
+    /// active player may: warm/parked players with external playback enabled
+    /// fight over the TV on every swipe and stall the feed.
+    var allowsCasting: Bool {
+        get { player.allowsExternalPlayback }
+        set { player.allowsExternalPlayback = newValue }
+    }
+
     /// Exposes the underlying AVPlayer's live pause state for lifecycle regression tests.
     var isAVPlayerPaused: Bool {
         player.rate == 0 && player.timeControlStatus == .paused
