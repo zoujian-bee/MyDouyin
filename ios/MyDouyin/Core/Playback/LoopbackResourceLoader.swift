@@ -159,6 +159,21 @@ final class LoopbackAssetResourceLoader: NSObject, AVAssetResourceLoaderDelegate
         case "127.0.0.1", "localhost", "::1", "[::1]":
             return true
         default:
+            // Core streams carry the phone's Wi-Fi address so an AirPlay TV
+            // can fetch them; on the phone they are still its own proxy.
+            return url.host.map(isPrivateIPv4) ?? false
+        }
+    }
+
+    static func isPrivateIPv4(_ host: String) -> Bool {
+        let parts = host.split(separator: ".").compactMap { UInt8($0) }
+        guard parts.count == 4 else { return false }
+        switch (parts[0], parts[1]) {
+        case (10, _), (192, 168):
+            return true
+        case (172, 16...31):
+            return true
+        default:
             return false
         }
     }
@@ -182,7 +197,7 @@ final class LoopbackAssetResourceLoader: NSObject, AVAssetResourceLoaderDelegate
     /// URLs inside an HLS `.m3u8` playlist to `mydouyin-loopback://...`.
     static func rewritePlaylist(_ body: String) -> String {
         guard !body.isEmpty else { return body }
-        let pattern = #"(?i)http://(127\.0\.0\.1|\[::1\]|localhost)(?=[:/]|$)"#
+        let pattern = #"(?i)http://(127\.0\.0\.1|\[::1\]|localhost|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})(?=[:/]|$)"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return body }
         let range = NSRange(body.startIndex..., in: body)
         return regex.stringByReplacingMatches(in: body, range: range, withTemplate: "\(Self.scheme)://$1")
