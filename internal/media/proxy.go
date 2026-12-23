@@ -1840,15 +1840,36 @@ func ExposeCoreProxy(ctx context.Context, source string, opts StreamOptions, vod
 		}
 		opts.passthrough = false
 		if muxed, ok := muxedForExternal(opts); ok {
-			u, release, err := localProxy.registerOptions(ctx, source, muxed, true)
+			u, release, err := registerCore(ctx, source, muxed, true)
 			if !errors.Is(err, errNotMuxable) {
 				return u, release, err
 			}
 		}
-		return localProxy.registerOptions(ctx, source, opts, true)
+		return registerCore(ctx, source, opts, true)
 	}
 	opts.passthrough = false
-	return localProxy.registerOptions(ctx, source, opts, false)
+	return registerCore(ctx, source, opts, false)
+}
+
+// registerCore registers a core stream. On iOS the route lives on the LAN
+// proxy with the phone's Wi-Fi address in its URLs: AirPlay hands the stream
+// URL to the TV, which cannot fetch 127.0.0.1 (it would dial itself and
+// report a network error), while the phone plays its own LAN address fine.
+// Without a private LAN address (cellular only, VPN route) it falls back to
+// the loopback proxy, where casting simply will not work.
+func registerCore(ctx context.Context, source string, opts StreamOptions, vod bool) (string, func(), error) {
+	SyncLoopbackProxy()
+	if runtime.GOOS == "ios" {
+		if ip, err := lanIPFor(""); err == nil && isPrivateLANIP(ip) {
+			return lanProxy.registerAt(ctx, ip, source, opts, vod)
+		}
+	}
+	return localProxy.registerOptions(ctx, source, opts, vod)
+}
+
+func isPrivateLANIP(ip string) bool {
+	parsed := net.ParseIP(ip)
+	return parsed != nil && parsed.IsPrivate()
 }
 
 // muxedForExternal is opts with its DASH or SABR tracks muxed into one fMP4
