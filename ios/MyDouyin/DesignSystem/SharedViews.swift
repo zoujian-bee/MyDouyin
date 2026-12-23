@@ -3,17 +3,49 @@ import UIKit
 
 /// AirPlay cast button (投屏到电视). Tapping opens the system route picker;
 /// playback continues on the TV while the phone switches apps or locks.
+/// A VPN/proxy （梯子） blocks mDNS discovery, so warn when no route is found.
+@MainActor
+final class AirPlayCastButton: AVRoutePickerView, AVRoutePickerViewDelegate {
+    private let routeDetector = AVRouteDetector()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        delegate = self
+        routeDetector.isRouteDetectionEnabled = true
+        tintColor = .white
+        activeTintColor = .systemBlue
+        backgroundColor = UIColor.black.withAlphaComponent(0.36)
+        layer.cornerRadius = 18
+        clipsToBounds = true
+        accessibilityLabel = "投屏到电视"
+        translatesAutoresizingMaskIntoConstraints = false
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func routePickerViewWillBeginPresentingRoutes(_ routePickerView: AVRoutePickerView) {
+        guard !routeDetector.multipleRoutesDetected else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self, !self.routeDetector.multipleRoutesDetected,
+                  let presenter = self.window?.rootViewController else { return }
+            var top = presenter
+            while let presented = top.presentedViewController { top = presented }
+            guard !(top is UIAlertController) else { return }
+            let alert = UIAlertController(
+                title: "搜不到电视",
+                message: "请关掉梯子/VPN，手机和电视连同一个 Wi-Fi，再点投屏。",
+                preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(title: "知道了", style: .default))
+            top.present(alert, animated: true)
+        }
+    }
+}
+
 @MainActor
 func makeAirPlayCastButton() -> AVRoutePickerView {
-    let picker = AVRoutePickerView()
-    picker.tintColor = .white
-    picker.activeTintColor = .systemBlue
-    picker.backgroundColor = UIColor.black.withAlphaComponent(0.36)
-    picker.layer.cornerRadius = 18
-    picker.clipsToBounds = true
-    picker.accessibilityLabel = "投屏到电视"
-    picker.translatesAutoresizingMaskIntoConstraints = false
-    return picker
+    AirPlayCastButton()
 }
 
 /// Signature MyDouyin navigation bar pill showing the active mode's official porcelain icon,
