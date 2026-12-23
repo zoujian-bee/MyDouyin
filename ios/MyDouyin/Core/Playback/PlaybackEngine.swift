@@ -209,6 +209,13 @@ final class PlaybackEngine: NSObject {
     /// AppStore suspends the Go core, so the TV loses the stream and exits casting.
     /// Cleared only in the foreground when the route is really gone, or on close().
     private var castingLatched = false
+    /// Silent loop that keeps the process (and with it the Go core's LAN
+    /// proxy) alive while casting. AirPlay video alone does not stop iOS
+    /// suspending the app on lock — the TV is meant to pull the URL itself —
+    /// but here the TV pulls from the phone, and a live HLS window is only a
+    /// few seconds, so suspension starves the TV and it exits casting.
+    /// VOD survived because the TV buffers the whole file; live cannot.
+    private var castingKeepAlivePlayer: AVAudioPlayer?
     private var castingRemoteTargets: [(MPRemoteCommand, Any)] = []
     private var lastNowPlayingSec = -1
     var isMuted: Bool {
@@ -334,6 +341,7 @@ final class PlaybackEngine: NSObject {
                         self.castingLatched = true
                         self.player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
                         Self.activateAudioSession(mode: .moviePlayback)
+                        self.startCastingKeepAliveAudio()
                         self.updateBackgroundPlaybackRegistration()
                         self.publishCastingNowPlaying()
                         self.installCastingRemoteCommands()
@@ -368,6 +376,9 @@ final class PlaybackEngine: NSObject {
             let poster = note.object.map { ObjectIdentifier($0 as AnyObject) }
             MainActor.assumeIsolated {
                 guard let self, poster != ObjectIdentifier(self.group ?? self) else { return }
+                // Another player claiming audio must not pause a cast: the
+                // TV stream the user is watching would stop with it.
+                guard !self.castingLatched, !self.player.isExternalPlaybackActive else { return }
                 self.pause()
             }
         }
@@ -940,9 +951,55 @@ final class PlaybackEngine: NSObject {
         castingLatched = true
         player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
         Self.activateAudioSession(mode: .moviePlayback)
+        startCastingKeepAliveAudio()
         updateBackgroundPlaybackRegistration()
         publishCastingNowPlaying()
         installCastingRemoteCommands()
+    }
+
+    /// Starts (or resumes) the silent keep-alive loop. Volume is near zero
+    /// but non-zero so iOS counts it as playing audio for the background
+    /// audio mode; it rides the same session/route as the cast stream.
+    private func startCastingKeepAliveAudio() {
+        if let castingKeepAlivePlayer {
+            if !castingKeepAlivePlayer.isPlaying { castingKeepAlivePlayer.play() }
+            return
+        }
+        guard let player = try? AVAudioPlayer(data: Self.silentWAVData()) else { return }
+        player.numberOfLoops = -1
+        player.volume = 0.01
+        player.prepareToPlay()
+        player.play()
+        castingKeepAlivePlayer = player
+    }
+
+    private func stopCastingKeepAliveAudio() {
+        castingKeepAlivePlayer?.stop()
+        castingKeepAlivePlayer = nil
+    }
+
+    /// One second of 44.1 kHz 16-bit mono silence as a WAV, generated so no
+    /// asset has to ship for the keep-alive loop.
+    static func silentWAVData(sampleRate: Int = 44_100) -> Data {
+        let dataBytes = sampleRate * 2
+        var data = Data()
+        func append(_ string: String) { data.append(contentsOf: Array(string.utf8)) }
+        func append32(_ value: UInt32) { withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) } }
+        func append16(_ value: UInt16) { withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) } }
+        append("RIFF")
+        append32(UInt32(36 + dataBytes))
+        append("WAVEfmt ")
+        append32(16)
+        append16(1) // PCM
+        append16(1) // mono
+        append32(UInt32(sampleRate))
+        append32(UInt32(sampleRate * 2)) // byte rate
+        append16(2) // block align
+        append16(16) // bits per sample
+        append("data")
+        append32(UInt32(dataBytes))
+        data.append(Data(count: dataBytes))
+        return data
     }
 
     private func handleWillResignActive() {
@@ -1089,7 +1146,11 @@ final class PlaybackEngine: NSObject {
         guard let typeRaw, let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
         switch type {
         case .began:
-            if state.isPlaying {
+            if castingLatched || player.isExternalPlaybackActive {
+                // Lock-screen route flicker can surface as an interruption;
+                // pausing here stops the TV. Keep the cast alive instead.
+                reassertCastingKeepAlive()
+            } else if state.isPlaying {
                 resumeAfterInterruption = true
                 pause()
             }
@@ -1139,15 +1200,23 @@ final class PlaybackEngine: NSObject {
         NowPlayingOwner.claim(self)
         let card = state.session?.card ?? request?.card
         let title = card.map { $0.subtitle.isEmpty ? $0.title : $0.subtitle } ?? ""
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+        var info: [String: Any] = [
             MPMediaItemPropertyTitle: title.isEmpty ? (card?.author ?? "MyDouyin") : title,
             MPMediaItemPropertyArtist: card?.author ?? "",
-            MPMediaItemPropertyPlaybackDuration: state.durationSec,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: currentSeconds,
             MPNowPlayingInfoPropertyPlaybackRate: state.isPlaying ? Double(activeRate) : 0.0,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.video.rawValue,
         ]
+        if isCurrentStreamLive {
+            // A live room has no duration; publishing elapsed > duration 0
+            // reads as already-ended on the lock screen. Mark it live and
+            // leave duration/elapsed out.
+            info[MPNowPlayingInfoPropertyIsLiveStream] = true
+        } else {
+            info[MPMediaItemPropertyPlaybackDuration] = state.durationSec
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentSeconds
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         lastNowPlayingSec = Int(currentSeconds)
     }
 
@@ -1174,6 +1243,7 @@ final class PlaybackEngine: NSObject {
     }
 
     private func clearCastingNowPlaying() {
+        stopCastingKeepAliveAudio()
         let center = MPRemoteCommandCenter.shared()
         for (command, token) in castingRemoteTargets { command.removeTarget(token) }
         castingRemoteTargets.removeAll()
@@ -1481,8 +1551,13 @@ final class PlaybackEngine: NSObject {
         next.currentSec = position
         next.durationSec = duration
         state = next
-        if (castingLatched || player.isExternalPlaybackActive), Int(position) != lastNowPlayingSec {
-            publishCastingNowPlaying()
+        if castingLatched || player.isExternalPlaybackActive {
+            // Live has no elapsed to advance; republishing every second only
+            // churns the lock screen. VOD keeps the per-second progress.
+            let interval = isCurrentStreamLive ? 10 : 1
+            if Int(position) - lastNowPlayingSec >= interval || lastNowPlayingSec < 0 {
+                publishCastingNowPlaying()
+            }
         }
         guard state.isPlaying, !endedFired else { return }
         if PlaybackMath.reachedOutro(
