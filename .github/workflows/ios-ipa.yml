@@ -1,0 +1,35 @@
+name: iOS IPA (unsigned)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "ios/**"
+      - "internal/**"
+      - "cmd/ioscore/**"
+      - "scripts/build-ios-*.sh"
+      - ".github/workflows/ios-ipa.yml"
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          go version
+      - name: Build unsigned IPA
+        run: ./scripts/build-ios-ipa.sh --out "$GITHUB_WORKSPACE/build/ios-ipa"
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mydouyin-ios-unsigned-ipa
+          path: build/ios-ipa/*.ipa
+          if-no-files-found: error
