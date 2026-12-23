@@ -711,6 +711,7 @@ func DropIdleConnections() {
 func SuspendLoopback() {
 	DropIdleConnections()
 	localProxy.dropAllHeadRest()
+	lanProxy.dropAllHeadRest()
 }
 
 func (p *streamProxy) dropAllHeadRest() {
@@ -1245,7 +1246,16 @@ func (p *streamProxy) startLocked(preferAddr string) error {
 		listenFn = net.Listen
 	}
 	if p.listen != "" {
-		ln, err := listenFn("tcp", p.listen)
+		listenAddr := p.listen
+		if preferAddr != "" {
+			if _, port, err := net.SplitHostPort(preferAddr); err == nil && port != "" && port != "0" {
+				listenAddr = net.JoinHostPort("", port)
+			}
+		}
+		ln, err := listenFn("tcp", listenAddr)
+		if err != nil && listenAddr != p.listen {
+			ln, err = listenFn("tcp", p.listen)
+		}
 		if err != nil {
 			p.mu.Lock()
 			p.err = err
@@ -1310,6 +1320,41 @@ func (p *streamProxy) EnsureLoopbackAlive() (string, error) {
 // and rebinds its listener if the OS reclaimed the socket.
 func EnsureLoopbackAlive() (string, error) {
 	return localProxy.EnsureLoopbackAlive()
+}
+
+// EnsureAlive is EnsureLoopbackAlive for the LAN proxy: its listener is
+// bound on all interfaces, so probe it via loopback on the same port and
+// rebind (preferring the old port) when iOS reclaimed the socket.
+func (p *streamProxy) EnsureAlive() (string, error) {
+	p.startMu.Lock()
+	defer p.startMu.Unlock()
+	p.mu.RLock()
+	addr := p.addr
+	p.mu.RUnlock()
+	if addr == "" {
+		return "", p.startLocked("")
+	}
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr, nil
+	}
+	if err := p.probeAddrWithTimeout(net.JoinHostPort("127.0.0.1", port), loopbackAliveProbeTimeout); err == nil {
+		return addr, nil
+	}
+	log.Printf("media: LAN proxy %s unreachable, rebinding", addr)
+	p.mu.RLock()
+	oldLn, oldSrv := p.ln, p.srv
+	p.mu.RUnlock()
+	if oldSrv != nil {
+		_ = oldSrv.Close()
+	}
+	if oldLn != nil {
+		_ = oldLn.Close()
+	}
+	p.mu.Lock()
+	p.ln, p.srv, p.addr = nil, nil, ""
+	p.mu.Unlock()
+	return "", p.startLocked(net.JoinHostPort("", port))
 }
 
 // startLoopback binds the local loopback proxy and self-probes it (#572).
@@ -1860,7 +1905,10 @@ func ExposeCoreProxy(ctx context.Context, source string, opts StreamOptions, vod
 func registerCore(ctx context.Context, source string, opts StreamOptions, vod bool) (string, func(), error) {
 	SyncLoopbackProxy()
 	if runtime.GOOS == "ios" {
-		if ip, err := lanIPFor(""); err == nil && isPrivateLANIP(ip) {
+		if ip, err := wifiIP(); err == nil && isPrivateLANIP(ip) {
+			// iOS may reclaim the LAN listener in background; probe/rebind
+			// before handing out URLs or casting dies permanently.
+			_, _ = lanProxy.EnsureAlive()
 			return lanProxy.registerAt(ctx, ip, source, opts, vod)
 		}
 	}
@@ -1870,6 +1918,38 @@ func registerCore(ctx context.Context, source string, opts StreamOptions, vod bo
 func isPrivateLANIP(ip string) bool {
 	parsed := net.ParseIP(ip)
 	return parsed != nil && parsed.IsPrivate()
+}
+
+// wifiIP returns the IPv4 address of the Wi-Fi interface (en0 on iOS).
+// Dialing the SSDP multicast group to pick a route returns the VPN/tun
+// address when a tunnel is up, which the TV cannot reach.
+func wifiIP() (string, error) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return "", err
+	}
+	for _, iface := range ifaces {
+		if iface.Name != "en0" || iface.Flags&net.FlagUp == 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			var ip net.IP
+			switch v := addr.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if ip4 := ip.To4(); ip4 != nil && ip4.IsPrivate() {
+				return ip4.String(), nil
+			}
+		}
+	}
+	return "", errors.New("media: no private IPv4 address on en0")
 }
 
 // muxedForExternal is opts with its DASH or SABR tracks muxed into one fMP4
@@ -2602,10 +2682,17 @@ func (p *streamProxy) routeOf(proxyURL string) *proxyRoute {
 	return p.routes[token]
 }
 
+func routeOfAny(proxyURL string) *proxyRoute {
+	if r := localProxy.routeOf(proxyURL); r != nil {
+		return r
+	}
+	return lanProxy.routeOf(proxyURL)
+}
+
 // MKVTracksForProxy returns the playable audio tracks, active audio track
 // number, and embedded subtitle tracks of an active MKV loopback route.
 func MKVTracksForProxy(proxyURL string) (audio []AudioTrack, activeAudio uint64, subs []SubtitleTrack) {
-	if r := localProxy.routeOf(proxyURL); r != nil && r.mkvPlan != nil {
+	if r := routeOfAny(proxyURL); r != nil && r.mkvPlan != nil {
 		return r.mkvPlan.trackInfo()
 	}
 	return nil, 0, nil
@@ -2614,7 +2701,7 @@ func MKVTracksForProxy(proxyURL string) (audio []AudioTrack, activeAudio uint64,
 // MKVSubtitleAtForProxy returns the active embedded subtitle text at at for
 // trackNum on an active MKV loopback route.
 func MKVSubtitleAtForProxy(proxyURL string, trackNum uint64, at time.Duration) string {
-	if r := localProxy.routeOf(proxyURL); r != nil && r.mkvPlan != nil {
+	if r := routeOfAny(proxyURL); r != nil && r.mkvPlan != nil {
 		return r.mkvPlan.subtitleAt(trackNum, at)
 	}
 	return ""
@@ -2625,7 +2712,7 @@ func MKVSubtitleAtForProxy(proxyURL string, trackNum uint64, at time.Duration) s
 // it changes, 0 if nothing more is known to come. With reading it is still on
 // its way, and next is when to ask again.
 func MKVSubtitlePictureForProxy(proxyURL string, trackNum uint64, at time.Duration) (pic *SubtitlePicture, next time.Duration, reading bool) {
-	if r := localProxy.routeOf(proxyURL); r != nil && r.mkvPlan != nil && r.mkvPlan.pgs != nil {
+	if r := routeOfAny(proxyURL); r != nil && r.mkvPlan != nil && r.mkvPlan.pgs != nil {
 		return r.mkvPlan.pgs.at(trackNum, at)
 	}
 	return nil, 0, false
@@ -2634,7 +2721,7 @@ func MKVSubtitlePictureForProxy(proxyURL string, trackNum uint64, at time.Durati
 // MKVSubtitleCuesForProxy returns a copy of all embedded subtitle cues
 // collected so far for trackNum on an active MKV loopback route.
 func MKVSubtitleCuesForProxy(proxyURL string, trackNum uint64) []SubtitleCue {
-	if r := localProxy.routeOf(proxyURL); r != nil && r.mkvPlan != nil {
+	if r := routeOfAny(proxyURL); r != nil && r.mkvPlan != nil {
 		return r.mkvPlan.subtitleCues(trackNum)
 	}
 	return nil
@@ -2667,6 +2754,19 @@ func (p *streamProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if route == nil {
 		http.NotFound(w, r)
 		return
+	}
+	if p == lanProxy {
+		// LAN routes are for the TV/phone on the same network only; fail closed.
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		ip := net.ParseIP(host)
+		if ip == nil || !(ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast()) {
+			http.NotFound(w, r)
+			return
+		}
 	}
 	route.requests.Add(1)
 	if !isPlaylistLeaf(leaf) {
