@@ -339,6 +339,14 @@ final class PlaybackEngineTests: XCTestCase {
         XCTAssertEqual(PlaybackMath.playerVolume(gain: 0.6, loudnessNorm: true, isLive: true), 1)
     }
 
+    func testCastingKeepAliveSilenceIsAValidWAV() {
+        let data = PlaybackEngine.silentWAVData(sampleRate: 44_100)
+        XCTAssertEqual(data.count, 44 + 44_100 * 2)
+        XCTAssertEqual(String(bytes: data.prefix(4), encoding: .ascii), "RIFF")
+        XCTAssertEqual(String(bytes: data[8..<12], encoding: .ascii), "WAVE")
+        XCTAssertTrue(data.dropFirst(44).allSatisfy { $0 == 0 }, "samples are silence")
+    }
+
     func testProgressReportCarriesTheSessionsEpisodeOnTheOpenedCard() {
         let origin = CoreMediaCard(source: "bili", id: "BV1", title: "原标题", ref: 7, extra: ["siteKey": .string("x")])
         let session = playSession(currentEpisode: 2, episodeCount: 5)
