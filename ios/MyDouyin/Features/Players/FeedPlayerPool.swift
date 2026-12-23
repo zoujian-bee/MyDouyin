@@ -110,6 +110,9 @@ final class FeedPlayerPool {
             guard slot.pageIndex != index || slot.key != entry.key else { continue }
             slot.engine.setTemporaryBoostRate(nil)
             slot.engine.continuesInBackground = false
+            // Only the active player may hold the AirPlay route; parked/warm
+            // players competing for the TV stall swiping while casting.
+            slot.engine.allowsCasting = false
             if slot.pageIndex != nil, slot.engine.state.isPlaying {
                 slot.engine.pauseForPool()
             }
@@ -155,6 +158,8 @@ final class FeedPlayerPool {
             onActiveStateChange?(index, slot.engine.state)
         }
 
+        targetSlot.engine.allowsCasting = true
+
         // 2. Keep `index - 1` warm (if non-live, valid, and matching); close live rooms & anything outside `[index - 1, index + 1]`.
         let prevEntry: FeedPoolEntry? = pages.indices.contains(index - 1) ? pages[index - 1] : nil
         let nextEntry: FeedPoolEntry? = pages.indices.contains(index + 1) ? pages[index + 1] : nil
@@ -177,6 +182,9 @@ final class FeedPlayerPool {
 
     /// Warms `activeIndex + 1` (if not live and not already warm) and prefetches artwork for `+1 ... +3`.
     func warmNextIfNeeded(activeIndex: Int, pages: [FeedPoolEntry]) {
+        // While casting, the TV pulls the stream through the phone; warming
+        // the next video competes for bandwidth/CPU and freezes swiping.
+        if activeSlot?.engine.isCasting == true { return }
         prefetchUpcomingArtwork(after: activeIndex, pages: pages)
 
         let nextIndex = activeIndex + 1
@@ -202,6 +210,7 @@ final class FeedPlayerPool {
         warmSlot.key = nextEntry.key
         warmSlot.isVertical = nextEntry.isVertical
         warmSlot.engine.continuesInBackground = false
+        warmSlot.engine.allowsCasting = false
         warmSlot.engine.setTemporaryBoostRate(nil)
         warmSlot.engine.setRate(playbackRate)
         applyVideoGravity(to: warmSlot)
