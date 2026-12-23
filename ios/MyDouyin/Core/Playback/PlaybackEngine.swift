@@ -1,5 +1,6 @@
 import AVFoundation
 import AVKit
+import MediaPlayer
 import UIKit
 
 /// Timing rules shared by the video and audio players, kept pure so tests can pin them.
@@ -202,6 +203,14 @@ final class PlaybackEngine: NSObject {
     private var userMuted = false
     private var wantsBackgroundPlayback = false
     private var isRebuildingForCast = false
+    /// Latched while an AirPlay session is (or was, before lock/background) active.
+    /// `isExternalPlaybackActive` and the audio route can flicker or drop when the
+    /// phone locks; without the latch the lifecycle handlers pause the player and
+    /// AppStore suspends the Go core, so the TV loses the stream and exits casting.
+    /// Cleared only in the foreground when the route is really gone, or on close().
+    private var castingLatched = false
+    private var castingRemoteTargets: [(MPRemoteCommand, Any)] = []
+    private var lastNowPlayingSec = -1
     var isMuted: Bool {
         get { player.isMuted }
         set {
@@ -214,11 +223,11 @@ final class PlaybackEngine: NSObject {
     /// otherwise iOS pauses a video player in the background.
     var continuesInBackground: Bool {
         // While AirPlay casting to a TV, playback must also survive app-switch / lock screen.
-        get { wantsBackgroundPlayback || player.isExternalPlaybackActive }
+        get { wantsBackgroundPlayback || player.isExternalPlaybackActive || castingLatched }
         set {
             wantsBackgroundPlayback = newValue
             player.audiovisualBackgroundPlaybackPolicy =
-                (newValue || player.isExternalPlaybackActive) ? .continuesIfPossible : .automatic
+                (newValue || player.isExternalPlaybackActive || castingLatched) ? .continuesIfPossible : .automatic
             updateBackgroundPlaybackRegistration()
         }
     }
@@ -246,8 +255,9 @@ final class PlaybackEngine: NSObject {
         !continuesInBackground && !isPiPActive
     }
 
-    /// True while AirPlay casting to an external screen (TV).
-    var isCasting: Bool { player.isExternalPlaybackActive }
+    /// True while AirPlay casting to an external screen (TV), including the
+    /// latched state across lock screen / background route flicker.
+    var isCasting: Bool { player.isExternalPlaybackActive || castingLatched }
 
     /// AirPlay route selected (earlier than isExternalPlaybackActive).
     var isAirPlayRouteSelected: Bool {
@@ -321,21 +331,30 @@ final class PlaybackEngine: NSObject {
                     guard let self else { return }
                     if player.isExternalPlaybackActive {
                         // Casting started: background/lock must not pause the TV playback.
+                        self.castingLatched = true
                         self.player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
                         Self.activateAudioSession(mode: .moviePlayback)
                         self.updateBackgroundPlaybackRegistration()
+                        self.publishCastingNowPlaying()
+                        self.installCastingRemoteCommands()
                         self.rebuildForCastingIfNeeded()
                         self.onCastingChanged?(true)
                     } else {
-                        self.player.audiovisualBackgroundPlaybackPolicy =
-                            self.wantsBackgroundPlayback ? .continuesIfPossible : .automatic
-                        self.updateBackgroundPlaybackRegistration()
-                        // Item rebuild briefly reports false; delay the end notice.
+                        // Item rebuild and lock screen briefly report false; only
+                        // treat it as casting ended in the foreground with the
+                        // AirPlay route really gone. While locked/backgrounded
+                        // keep the latch so nothing pauses or suspends the core.
                         Task { @MainActor [weak self] in
                             try? await Task.sleepCompat(milliseconds: 500)
                             guard let self,
                                   !self.player.isExternalPlaybackActive,
-                                  !self.isAirPlayRouteSelected else { return }
+                                  !self.isAirPlayRouteSelected,
+                                  UIApplication.shared.applicationState == .active else { return }
+                            self.castingLatched = false
+                            self.player.audiovisualBackgroundPlaybackPolicy =
+                                self.wantsBackgroundPlayback ? .continuesIfPossible : .automatic
+                            self.updateBackgroundPlaybackRegistration()
+                            self.clearCastingNowPlaying()
                             self.onCastingChanged?(false)
                         }
                     }
@@ -367,7 +386,7 @@ final class PlaybackEngine: NSObject {
         let id = ObjectIdentifier(self)
         // While casting, keep the core alive even when paused/buffering:
         // suspending it cuts the stream the TV is pulling through the phone.
-        if (continuesInBackground && state.isPlaying || player.isExternalPlaybackActive) && state.session != nil {
+        if (continuesInBackground && state.isPlaying || player.isExternalPlaybackActive || castingLatched) && state.session != nil {
             Self.backgroundActiveIDs.insert(id)
         } else {
             Self.backgroundActiveIDs.remove(id)
@@ -912,8 +931,23 @@ final class PlaybackEngine: NSObject {
         }
     }
 
+    /// Lock screen / app switch while casting: re-assert everything iOS needs
+    /// to keep AirPlay alive instead of pausing — background policy, active
+    /// audio session, Now Playing, and the core keep-alive registration.
+    private func reassertCastingKeepAlive() {
+        guard castingLatched || player.isExternalPlaybackActive
+            || (isAirPlayRouteSelected && state.isPlaying && state.session != nil) else { return }
+        castingLatched = true
+        player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+        Self.activateAudioSession(mode: .moviePlayback)
+        updateBackgroundPlaybackRegistration()
+        publishCastingNowPlaying()
+        installCastingRemoteCommands()
+    }
+
     private func handleWillResignActive() {
         isAppInactive = true
+        reassertCastingKeepAlive()
         guard Self.shouldPauseOnWillResignActive(
             continuesInBackground: continuesInBackground,
             allowsAutomaticPiP: allowsAutomaticPiP,
@@ -933,6 +967,7 @@ final class PlaybackEngine: NSObject {
 
     private func handleDidEnterBackground() {
         isAppInactive = true
+        reassertCastingKeepAlive()
         if state.isPlaying {
             wasPlayingBeforeBackground = true
         }
@@ -953,6 +988,22 @@ final class PlaybackEngine: NSObject {
 
     private func handleDidBecomeActive() {
         isAppInactive = false
+        if castingLatched, !player.isExternalPlaybackActive, !isAirPlayRouteSelected {
+            // Back in the foreground and the TV route is really gone: unlatch.
+            castingLatched = false
+            player.audiovisualBackgroundPlaybackPolicy =
+                wantsBackgroundPlayback ? .continuesIfPossible : .automatic
+            clearCastingNowPlaying()
+            updateBackgroundPlaybackRegistration()
+            onCastingChanged?(false)
+        } else if castingLatched {
+            reassertCastingKeepAlive()
+            // If iOS paused the player on lock despite the latch, resume the
+            // TV playback the user never asked to stop.
+            if state.isPlaying, player.currentItem != nil, player.timeControlStatus == .paused {
+                player.playImmediately(atRate: activeRate)
+            }
+        }
         guard pausedForInactive else { return }
         pausedForInactive = false
         wasPlayingBeforeBackground = false
@@ -1080,15 +1131,79 @@ final class PlaybackEngine: NSObject {
         attach(session, startAt: position > 1 ? Int(position) : pendingStartSec)
     }
 
+    /// Without Now Playing info iOS treats lock-screen AirPlay video as
+    /// abandoned and stops it; publish the casting item and own the lock
+    /// screen while casting.
+    private func publishCastingNowPlaying() {
+        guard castingLatched || player.isExternalPlaybackActive else { return }
+        NowPlayingOwner.claim(self)
+        let card = state.session?.card ?? request?.card
+        let title = card.map { $0.subtitle.isEmpty ? $0.title : $0.subtitle } ?? ""
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+            MPMediaItemPropertyTitle: title.isEmpty ? (card?.author ?? "MyDouyin") : title,
+            MPMediaItemPropertyArtist: card?.author ?? "",
+            MPMediaItemPropertyPlaybackDuration: state.durationSec,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: currentSeconds,
+            MPNowPlayingInfoPropertyPlaybackRate: state.isPlaying ? Double(activeRate) : 0.0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.video.rawValue,
+        ]
+        lastNowPlayingSec = Int(currentSeconds)
+    }
+
+    private func installCastingRemoteCommands() {
+        guard castingRemoteTargets.isEmpty else { return }
+        let center = MPRemoteCommandCenter.shared()
+        func on(_ command: MPRemoteCommand, _ action: @escaping @MainActor (PlaybackEngine) -> Bool) {
+            command.isEnabled = true
+            let token = command.addTarget { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, NowPlayingOwner.owns(self) else { return .noActionableNowPlayingItem }
+                    return action(self) ? .success : .commandFailed
+                }
+            }
+            castingRemoteTargets.append((command, token))
+        }
+        on(center.playCommand) { $0.play(); $0.publishCastingNowPlaying(); return true }
+        on(center.pauseCommand) { $0.pause(); $0.publishCastingNowPlaying(); return true }
+        on(center.togglePlayPauseCommand) { engine in
+            engine.togglePlayPause()
+            engine.publishCastingNowPlaying()
+            return true
+        }
+    }
+
+    private func clearCastingNowPlaying() {
+        let center = MPRemoteCommandCenter.shared()
+        for (command, token) in castingRemoteTargets { command.removeTarget(token) }
+        castingRemoteTargets.removeAll()
+        lastNowPlayingSec = -1
+        NowPlayingOwner.release(self)
+    }
+
     private func handleAudioRouteChange(reasonRaw: UInt?) {
         guard let reasonRaw,
               let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw) else {
             return
         }
         if reason == .oldDeviceUnavailable {
+            // Locking the phone can report the AirPlay route as unavailable
+            // even though the TV session is alive; pausing here is what made
+            // casting exit on lock. Only pause when the route is really gone
+            // in the foreground.
+            if castingLatched || player.isExternalPlaybackActive {
+                if isAirPlayRouteSelected || UIApplication.shared.applicationState != .active {
+                    reassertCastingKeepAlive()
+                    return
+                }
+                castingLatched = false
+                clearCastingNowPlaying()
+                updateBackgroundPlaybackRegistration()
+            }
             pause()
             return
         }
+        if isAirPlayRouteSelected, state.isPlaying, state.session != nil { castingLatched = true }
         rebuildForCastingIfNeeded()
     }
 
@@ -1330,6 +1445,8 @@ final class PlaybackEngine: NSObject {
 
     /// Flushes progress, releases the core's session and empties the player.
     func close() {
+        castingLatched = false
+        clearCastingNowPlaying()
         releaseSession(flush: true)
         generation += 1
         request = nil
@@ -1364,6 +1481,9 @@ final class PlaybackEngine: NSObject {
         next.currentSec = position
         next.durationSec = duration
         state = next
+        if (castingLatched || player.isExternalPlaybackActive), Int(position) != lastNowPlayingSec {
+            publishCastingNowPlaying()
+        }
         guard state.isPlaying, !endedFired else { return }
         if PlaybackMath.reachedOutro(
             positionSec: position, durationSec: duration, skipOutroSec: session.skipOutroSec,
