@@ -5,7 +5,7 @@ import UIKit
 /// playback continues on the TV while the phone switches apps or locks.
 /// A VPN/proxy （梯子） blocks mDNS discovery, so warn when no route is found.
 @MainActor
-final class AirPlayCastButton: AVRoutePickerView, AVRoutePickerViewDelegate {
+final class AirPlayCastButton: AVRoutePickerView, @MainActor AVRoutePickerViewDelegate {
     private let routeDetector = AVRouteDetector()
 
     override init(frame: CGRect) {
