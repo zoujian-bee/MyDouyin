@@ -1064,6 +1064,15 @@ final class PlaybackEngine: NSObject {
         guard !isRebuildingForCast, !isRecoveringNow else { return }
         guard isAirPlayRouteSelected || player.isExternalPlaybackActive else { return }
         guard resourceLoader != nil, let session = state.session else { return }
+        // No LAN address (no Wi-Fi): the stream URL is loopback, the TV can
+        // never pull it. Rebuilding would spin on the same loopback URL and
+        // mislead; say so instead and keep local playback untouched.
+        if let url = session.streamURL, LoopbackAssetResourceLoader.isLoopbackURL(url) {
+            var next = state
+            next.errorMessage = "投屏需要手机和电视连同一 Wi-Fi，当前没有局域网地址，无法投屏"
+            state = next
+            return
+        }
         let position = currentSeconds
         isRebuildingForCast = true
         defer { isRebuildingForCast = false }
