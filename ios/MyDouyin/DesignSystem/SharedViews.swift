@@ -1,4 +1,20 @@
+import AVKit
 import UIKit
+
+/// AirPlay cast button (投屏到电视). Tapping opens the system route picker;
+/// playback continues on the TV while the phone switches apps or locks.
+@MainActor
+func makeAirPlayCastButton() -> AVRoutePickerView {
+    let picker = AVRoutePickerView()
+    picker.tintColor = .white
+    picker.activeTintColor = .systemBlue
+    picker.backgroundColor = UIColor.black.withAlphaComponent(0.36)
+    picker.layer.cornerRadius = 18
+    picker.clipsToBounds = true
+    picker.accessibilityLabel = "投屏到电视"
+    picker.translatesAutoresizingMaskIntoConstraints = false
+    return picker
+}
 
 /// Signature MyDouyin navigation bar pill showing the active mode's official porcelain icon,
 /// name, accent status dot, and disclosure chevron.
