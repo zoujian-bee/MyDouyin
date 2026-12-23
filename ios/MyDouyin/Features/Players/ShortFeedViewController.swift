@@ -212,6 +212,9 @@ final class ShortFeedViewController: UIViewController {
     }()
     private var playingIndex: Int?
     private var isVisible = false
+    /// A presented landscape live-fullscreen page is borrowing the active engine's video view;
+    /// the feed must not pause playback while it is up.
+    private var isLiveFullscreenActive = false
     /// The core's like / collect / follow state per card, from its play session or an interaction.
     private var actionsById: [String: PlayActionState] = [:]
     private var subtitleTrack: SubtitleTrack?
@@ -499,7 +502,7 @@ final class ShortFeedViewController: UIViewController {
         super.viewWillDisappear(animated)
         isVisible = false
         endSpeedBoost()
-        pool.pauseAll()
+        if !isLiveFullscreenActive { pool.pauseAll() }
         syncListenSession()
     }
 
@@ -2101,6 +2104,27 @@ final class ShortFeedViewController: UIViewController {
         present(shareSheet, animated: true)
     }
 
+    /// Douyin live rooms are landscape streams shown in the portrait feed; like the official
+    /// app's rotate button, present a dedicated landscape page borrowing the active engine's
+    /// video view (the shell stays portrait-locked, a presented page turns on its own, as the
+    /// long-video player does). Playback keeps running; the view is handed back on exit.
+    private func presentLiveFullscreen() {
+        guard !isLiveFullscreenActive,
+              pages.indices.contains(currentIndex),
+              pages[currentIndex].card.isLive,
+              let engine = pool.activeEngine else { return }
+        isLiveFullscreenActive = true
+        let index = currentIndex
+        let fullscreen = LiveFullscreenViewController(videoView: engine.videoView)
+        fullscreen.onExit = { [weak self] in
+            guard let self else { return }
+            self.isLiveFullscreenActive = false
+            self.mountEngineIfCellExists(index: index, engine: engine)
+            if self.pausedByIndex[index] != true { self.pool.resumeActive() }
+        }
+        present(fullscreen, animated: true)
+    }
+
     private func sharePage(_ page: PageItem, from sourceView: UIView) {
         let card = page.card
         let text: String
@@ -2440,6 +2464,9 @@ extension ShortFeedViewController: UICollectionViewDataSource, UICollectionViewD
         cell.onTapLiveQuality = { [weak self] anchor in
             self?.presentQualityPicker(keepPosition: false, from: anchor)
         }
+        cell.onTapLiveFullscreen = { [weak self] in
+            self?.presentLiveFullscreen()
+        }
         cell.onScrubStateChanged = { [weak self] scrubbing in
             guard let self else { return }
             self.isScrubbingActive = scrubbing
@@ -2731,6 +2758,7 @@ private final class ShortFeedCell: UICollectionViewCell {
     var onToggleDanmaku: (() -> Void)?
     var onLiveClose: (() -> Void)?
     var onTapLiveQuality: ((UIView) -> Void)?
+    var onTapLiveFullscreen: (() -> Void)?
     var onScrubStateChanged: ((Bool) -> Void)?
     var onScrubSeek: ((Int, Bool) -> Void)?
     var onSpeedBoostChanged: ((Bool) -> Void)?
@@ -2839,6 +2867,7 @@ private final class ShortFeedCell: UICollectionViewCell {
     private let liveTitleQualityButton = UIButton(type: .custom)
     private let liveDanmakuCircleButton = UIButton(type: .custom)
     private let liveShareCircleButton = UIButton(type: .system)
+    private let liveFullscreenCircleButton = UIButton(type: .system)
 
     // Dynamic layout constraints
     private var danmakuTopConstraint: NSLayoutConstraint!
@@ -3789,6 +3818,19 @@ private final class ShortFeedCell: UICollectionViewCell {
         liveShareCircleButton.addTarget(self, action: #selector(didTapLiveShare), for: .touchUpInside)
         liveBottomBar.addSubview(liveShareCircleButton)
 
+        liveFullscreenCircleButton.backgroundColor = UIColor.black.withAlphaComponent(0.36)
+        liveFullscreenCircleButton.tintColor = .white
+        liveFullscreenCircleButton.layer.cornerRadius = 18
+        liveFullscreenCircleButton.clipsToBounds = true
+        liveFullscreenCircleButton.setImage(
+            UIImage(systemName: "arrow.up.left.and.arrow.down.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)),
+            for: .normal
+        )
+        liveFullscreenCircleButton.accessibilityLabel = "横屏全屏"
+        liveFullscreenCircleButton.translatesAutoresizingMaskIntoConstraints = false
+        liveFullscreenCircleButton.addTarget(self, action: #selector(didTapLiveFullscreen), for: .touchUpInside)
+        liveBottomBar.addSubview(liveFullscreenCircleButton)
+
         liveTopBarTopConstraint = liveTopBar.topAnchor.constraint(equalTo: liveOverlayContainer.topAnchor, constant: 54)
         liveBottomBarBottomConstraint = liveBottomBar.bottomAnchor.constraint(equalTo: liveOverlayContainer.bottomAnchor, constant: -24)
 
@@ -3843,7 +3885,12 @@ private final class ShortFeedCell: UICollectionViewCell {
             liveShareCircleButton.widthAnchor.constraint(equalToConstant: 36),
             liveShareCircleButton.heightAnchor.constraint(equalToConstant: 36),
 
-            liveDanmakuCircleButton.trailingAnchor.constraint(equalTo: liveShareCircleButton.leadingAnchor, constant: -10),
+            liveFullscreenCircleButton.trailingAnchor.constraint(equalTo: liveShareCircleButton.leadingAnchor, constant: -10),
+            liveFullscreenCircleButton.centerYAnchor.constraint(equalTo: liveBottomBar.centerYAnchor),
+            liveFullscreenCircleButton.widthAnchor.constraint(equalToConstant: 36),
+            liveFullscreenCircleButton.heightAnchor.constraint(equalToConstant: 36),
+
+            liveDanmakuCircleButton.trailingAnchor.constraint(equalTo: liveFullscreenCircleButton.leadingAnchor, constant: -10),
             liveDanmakuCircleButton.centerYAnchor.constraint(equalTo: liveBottomBar.centerYAnchor),
             liveDanmakuCircleButton.widthAnchor.constraint(equalToConstant: 36),
             liveDanmakuCircleButton.heightAnchor.constraint(equalToConstant: 36),
@@ -4770,6 +4817,10 @@ private final class ShortFeedCell: UICollectionViewCell {
 
     @objc private func didTapLiveClose() {
         onLiveClose?()
+    }
+
+    @objc private func didTapLiveFullscreen() {
+        onTapLiveFullscreen?()
     }
 
     @objc private func didTapLiveQuality() {
@@ -6208,6 +6259,90 @@ private final class ShortFeedGlassCapsuleControl: UIControl {
                 self.transform = self.isHighlighted ? CGAffineTransform(scaleX: 0.96, y: 0.96) : .identity
                 self.contentContainer.alpha = self.isHighlighted ? 0.78 : 1.0
             }
+        }
+    }
+}
+
+
+/// Landscape full-screen page for a Douyin/TikTok live room, borrowing the feed engine's
+/// video view. Presented full screen so it can turn sideways while the shell stays portrait
+/// (same approach as LongPlayerViewController); exiting hands the view back via `onExit`.
+@MainActor
+private final class LiveFullscreenViewController: UIViewController {
+    var onExit: (() -> Void)?
+    private let videoView: UIView
+    private let exitButton = UIButton(type: .system)
+    private var didExit = false
+
+    init(videoView: UIView) {
+        self.videoView = videoView
+        super.init(nibName: nil, bundle: nil)
+        modalPresentationStyle = .fullScreen
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
+    override var prefersStatusBarHidden: Bool { true }
+    override var prefersHomeIndicatorAutoHidden: Bool { true }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        videoView.removeFromSuperview()
+        videoView.frame = view.bounds
+        videoView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(videoView)
+
+        exitButton.backgroundColor = UIColor.black.withAlphaComponent(0.36)
+        exitButton.tintColor = .white
+        exitButton.layer.cornerRadius = 18
+        exitButton.clipsToBounds = true
+        exitButton.setImage(
+            UIImage(systemName: "arrow.down.right.and.arrow.up.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)),
+            for: .normal
+        )
+        exitButton.accessibilityLabel = "退出横屏全屏"
+        exitButton.translatesAutoresizingMaskIntoConstraints = false
+        exitButton.addTarget(self, action: #selector(didTapExit), for: .touchUpInside)
+        view.addSubview(exitButton)
+        NSLayoutConstraint.activate([
+            exitButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            exitButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -16),
+            exitButton.widthAnchor.constraint(equalToConstant: 36),
+            exitButton.heightAnchor.constraint(equalToConstant: 36),
+        ])
+        view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(didTapStage)))
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        requestOrientation(.landscapeRight)
+    }
+
+    @objc private func didTapStage() {
+        exitButton.isHidden.toggle()
+    }
+
+    @objc private func didTapExit() {
+        guard !didExit else { return }
+        didExit = true
+        requestOrientation(.portrait)
+        dismiss(animated: true) { [weak self] in self?.onExit?() }
+    }
+
+    /// Same rotation helper as LongPlayerViewController.requestOrientation.
+    private func requestOrientation(_ mask: UIInterfaceOrientationMask) {
+        guard let scene = view.window?.windowScene else { return }
+        if #available(iOS 16.0, *) {
+            setNeedsUpdateOfSupportedInterfaceOrientations()
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
+        } else {
+            let target: UIInterfaceOrientation = mask == .portrait ? .portrait : .landscapeRight
+            UIDevice.current.setValue(target.rawValue, forKey: "orientation")
+            UIViewController.attemptRotationToDeviceOrientation()
         }
     }
 }
