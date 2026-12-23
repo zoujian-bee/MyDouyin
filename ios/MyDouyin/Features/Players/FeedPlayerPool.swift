@@ -45,6 +45,7 @@ final class FeedPlayerPool {
     private var activeSlot: Slot?
     private var continuesInBackground = false
     private var prefetchedURLs: Set<URL> = []
+    private var isCastingActive = false
 
     /// Current playback rate applied across all short-feed slots (separate from temporary 2x hold boost).
     private(set) var playbackRate: Float
@@ -91,6 +92,11 @@ final class FeedPlayerPool {
                 guard let self, let slot, slot === self.activeSlot, let index = slot.pageIndex else { return }
                 self.onActiveEnded?(index)
             }
+            slot.engine.onCastingChanged = { [weak self, weak slot] casting in
+                guard let self, let slot, slot === self.activeSlot else { return }
+                self.isCastingActive = casting
+                if casting { self.stopWarmSlotsForCasting() }
+            }
         }
     }
 
@@ -118,6 +124,17 @@ final class FeedPlayerPool {
             }
         }
 
+        // Casting swipe: release other slots BEFORE the new one plays, so two
+        // players never hold allowsExternalPlayback at once and fight over the TV.
+        let castingNow = isCastingActive
+            || slots.contains { $0.engine.isCasting || $0.engine.isAirPlayRouteSelected }
+        if castingNow {
+            for slot in slots where !(slot.pageIndex == index && slot.key == entry.key) {
+                slot.engine.allowsCasting = false
+                if slot.pageIndex != nil { releaseSlot(slot) }
+            }
+        }
+
         // 1. Activate target index (warm hit or cold open on recycled slot).
         let targetSlot: Slot
         if let warmHit = slots.first(where: {
@@ -136,6 +153,7 @@ final class FeedPlayerPool {
                targetSlot.engine.state.currentSec >= targetSlot.engine.state.durationSec - 1.0 {
                 targetSlot.engine.seek(to: 0, exact: true)
             }
+            targetSlot.engine.allowsCasting = true
             if autoplay {
                 targetSlot.engine.activatePrepared()
             } else {
@@ -154,11 +172,19 @@ final class FeedPlayerPool {
             slot.engine.setTemporaryBoostRate(nil)
             slot.engine.continuesInBackground = continuesInBackground
             slot.engine.isMuted = false
+            slot.engine.allowsCasting = true
             slot.engine.open(entry.request, startAt: entry.startAt, autoplay: autoplay)
             onActiveStateChange?(index, slot.engine.state)
         }
 
-        targetSlot.engine.allowsCasting = true
+        // Calibrate casting state from the target's actual route so a stale
+        // true (old slot's false callback dropped) cannot freeze preloading.
+        isCastingActive = targetSlot.engine.isCasting || targetSlot.engine.isAirPlayRouteSelected
+        if isCastingActive {
+            stopWarmSlotsForCasting()
+            warmNextIfNeeded(activeIndex: index, pages: pages)
+            return
+        }
 
         // 2. Keep `index - 1` warm (if non-live, valid, and matching); close live rooms & anything outside `[index - 1, index + 1]`.
         let prevEntry: FeedPoolEntry? = pages.indices.contains(index - 1) ? pages[index - 1] : nil
@@ -184,7 +210,9 @@ final class FeedPlayerPool {
     func warmNextIfNeeded(activeIndex: Int, pages: [FeedPoolEntry]) {
         // While casting, the TV pulls the stream through the phone; warming
         // the next video competes for bandwidth/CPU and freezes swiping.
-        if activeSlot?.engine.isCasting == true { return }
+        if isCastingActive
+            || activeSlot?.engine.isCasting == true
+            || activeSlot?.engine.isAirPlayRouteSelected == true { return }
         prefetchUpcomingArtwork(after: activeIndex, pages: pages)
 
         let nextIndex = activeIndex + 1
@@ -235,6 +263,7 @@ final class FeedPlayerPool {
         slot.engine.isMuted = false
         slot.engine.setRate(playbackRate)
         slot.engine.continuesInBackground = continuesInBackground
+        slot.engine.allowsCasting = true
         slot.engine.activatePrepared()
     }
 
@@ -244,6 +273,7 @@ final class FeedPlayerPool {
         }
         activeSlot = nil
         continuesInBackground = false
+        isCastingActive = false
         cancelAllPrefetchedArtwork()
     }
 
@@ -326,9 +356,19 @@ final class FeedPlayerPool {
         }
     }
 
+    private func stopWarmSlotsForCasting() {
+        cancelAllPrefetchedArtwork()
+        for slot in slots where slot !== activeSlot {
+            guard slot.pageIndex != nil else { continue }
+            slot.engine.allowsCasting = false
+            releaseSlot(slot)
+        }
+    }
+
     private func releaseSlot(_ slot: Slot) {
         slot.engine.setTemporaryBoostRate(nil)
         slot.engine.continuesInBackground = false
+        slot.engine.allowsCasting = false
         slot.engine.close()
         slot.pageIndex = nil
         slot.key = nil
