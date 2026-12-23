@@ -240,8 +240,29 @@ func TestManualCookieImportUsesLoginURLAndCompanionRouteRecordsDiagnostics(t *te
 		t.Fatalf("manual cookie import page URL = %q, want %q", req.Params.URL, dy.LoginURL)
 	}
 
-	// Companion offline routing error must be recorded in GET /api/v1/diagnostics/events without leaking secrets.
+	// Paired but companion offline: the eval falls through to this device's
+	// own bridge instead of dead-ending with "companion offline".
 	c.env.paired = func() bool { return true }
+	done2 := make(chan error, 1)
+	go func() {
+		_, err := c.env.Web("douyin").Eval(ctx, "return true")
+		done2 <- err
+	}()
+	if err := wsjson.Read(ctx, conn, &req); err != nil {
+		t.Fatal(err)
+	}
+	if err := wsjson.Write(ctx, conn, map[string]any{"id": req.ID, "result": map[string]any{"value": true}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done2; err != nil {
+		t.Fatalf("paired-but-offline eval should use local bridge, got %v", err)
+	}
+	// With no local bridge either, the companion-offline error is recorded in
+	// GET /api/v1/diagnostics/events without leaking secrets.
+	conn.CloseNow()
+	for c.env.bridge.Connected() && ctx.Err() == nil {
+		time.Sleep(time.Millisecond)
+	}
 	if _, err := c.env.Web("douyin").Eval(ctx, "return true"); err == nil {
 		t.Fatal("expected companion offline error")
 	}

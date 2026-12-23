@@ -57,7 +57,14 @@ func (w *brokerWeb) run(ctx context.Context, op, js string) (WebResult, error) {
 	}
 	// A paired device can subsequently sign in on Android itself. Keep each
 	// login on the page that owns its device keys, including during refresh.
-	desktopOnly := w.platform == "douyin" && !session.LocalWeb && w.e.paired != nil && w.e.paired()
+	// A paired desktop owns the login's device keys while it answers; when it is
+	// offline, fall through to this device's own WebView bridge instead of
+	// dead-ending every signed request (e.g. expanding comment replies) with
+	// "companion offline". Douyin may then ask for verification, which the
+	// verify flow already surfaces; with no local bridge either, the
+	// ErrNeedCompanion below still explains the situation.
+	companionOnline := w.e.companion() != nil
+	desktopOnly := w.platform == "douyin" && !session.LocalWeb && companionOnline && w.e.paired != nil && w.e.paired()
 	if o := w.e.companion(); o != nil && !session.LocalWeb {
 		if op == "eval" && session.Value != "" {
 			live, err := o.WebEval(ctx, w.platform, "cookies", page, "")
@@ -85,7 +92,7 @@ func (w *brokerWeb) run(ctx context.Context, op, js string) (WebResult, error) {
 			return WebResult{}, err
 		}
 	}
-	if desktopOnly {
+	if desktopOnly || (w.platform == "douyin" && !session.LocalWeb && w.e.paired != nil && w.e.paired() && !w.e.bridge.Connected()) {
 		err := ErrNeedCompanion("电脑伴侣离线：请打开电脑上的 MyDouyin。若要独立使用，请在「设置 → 客厅伴侣」中断开配对")
 		w.e.recordDiag("companion_route", http.StatusServiceUnavailable, "companion_offline", err.Error())
 		return WebResult{}, err
@@ -123,7 +130,9 @@ func (e *env) dyPageHere() bool {
 	}) {
 		return true
 	}
-	return e.companion() == nil && (e.paired == nil || !e.paired())
+	// Paired but offline: reads fall through to this device's bridge (see run),
+	// so a verification passed here helps too.
+	return e.companion() == nil
 }
 
 // Read the current profile for each local call: an import or account switch
