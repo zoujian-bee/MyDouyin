@@ -98,6 +98,11 @@ final class SearchViewController: UIViewController, SystemNavigationBarHiding {
 
     private var currentQuery: String = ""
     private var target: SearchTarget
+    /// Set only by a platform page's own title search. While set, platform chips stay hidden and
+    /// app-wide mode changes cannot retarget the query; ordinary 搜索 entry clears it.
+    private var lockedMode: ModeID?
+    var targetMode: ModeID? { target.mode }
+    var isSearchTargetLocked: Bool { lockedMode != nil }
     private(set) var selectedResultTab: SearchResultTab = .all
     /// The platform's POST /api/v1/modes/{mode}/ai_search instead of its search, for plugins that have it.
     private var usesAISearch = false
@@ -371,7 +376,7 @@ final class SearchViewController: UIViewController, SystemNavigationBarHiding {
         let scale = max(traitCollection.displayScale, 2.0)
         searchPillView.layer.borderWidth = focused ? 1.5 : (1.0 / scale)
         if focused {
-            let accent = Theme.accent(for: store.activeMode).resolvedColor(with: traitCollection)
+            let accent = Theme.accent(for: target.mode ?? store.activeMode).resolvedColor(with: traitCollection)
             searchPillView.layer.borderColor = accent.withAlphaComponent(0.65).cgColor
         } else {
             searchPillView.layer.borderColor = Theme.hairlineStrong.resolvedColor(with: traitCollection).cgColor
@@ -384,6 +389,12 @@ final class SearchViewController: UIViewController, SystemNavigationBarHiding {
         store.visibleGroups.flatMap { store.visibleModes(in: $0) }.filter(\.supportsSearch)
     }
 
+    /// 懂片帝 is a plugin: before its descriptor registers, `ModeID.label` is the raw id.
+    /// Never leak that into Chinese UI copy.
+    static func displayLabel(for mode: ModeID) -> String {
+        mode == .dongpian ? "懂片帝" : mode.label
+    }
+
     private func hasHotSearch(_ mode: ModeID) -> Bool {
         Self.hotSearchModes.contains(mode) || mode.capabilities.contains(.suggest)
     }
@@ -394,13 +405,14 @@ final class SearchViewController: UIViewController, SystemNavigationBarHiding {
 
     /// The chip row, the AI toggle and the placeholder, from `target`.
     private func updateTargetControls() {
-        if let mode = target.mode, !platformModes.contains(mode) {
+        if lockedMode == nil, let mode = target.mode, !platformModes.contains(mode) {
             target = .platform(store.activeMode)
         }
+        platformScroll.isHidden = lockedMode != nil
         if !offersAISearch(target) { usesAISearch = false }
 
         platformStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        let chips: [(SearchTarget, String)] = [(.all, "全部")] + platformModes.map { (.platform($0), $0.label) }
+        let chips: [(SearchTarget, String)] = [(.all, "全部")] + platformModes.map { (.platform($0), Self.displayLabel(for: $0)) }
         for (chipTarget, title) in chips {
             platformStack.addArrangedSubview(makePlatformChip(title: title, target: chipTarget))
         }
@@ -410,7 +422,10 @@ final class SearchViewController: UIViewController, SystemNavigationBarHiding {
         let placeholder: String
         switch target {
         case .all: placeholder = "在所有平台里搜（较慢）"
-        case .platform(let mode): placeholder = usesAISearch ? "用一句话描述想看的剧情或感觉" : "搜索\(mode.label)"
+        case .platform(let mode):
+            placeholder = usesAISearch
+                ? "用一句话描述想看的剧情或感觉"
+                : (lockedMode == mode ? "只搜\(Self.displayLabel(for: mode))" : "搜索\(Self.displayLabel(for: mode))")
         }
         searchTextField.attributedPlaceholder = NSAttributedString(
             string: placeholder,
@@ -437,6 +452,7 @@ final class SearchViewController: UIViewController, SystemNavigationBarHiding {
 
     /// A chip, or a hot word from another platform: the hot list and the search follow the platform.
     private func selectTarget(_ newTarget: SearchTarget, search: Bool = true) {
+        if let lockedMode, newTarget != .platform(lockedMode) { return }
         guard newTarget != target else { return }
         target = newTarget
         selectedResultTab = .all
@@ -978,7 +994,7 @@ final class SearchViewController: UIViewController, SystemNavigationBarHiding {
             let list = items(mode, limit: .max)
             if !list.isEmpty { return [.hotTrends(mode: mode, items: list, isPreview: false)] }
             if hotLoading.contains(mode) || usesAISearch { return [] }
-            return [.message(.empty("\(mode.label)没有热搜榜，直接输入关键词搜索"))]
+            return [.message(.empty("\(Self.displayLabel(for: mode))没有热搜榜，直接输入关键词搜索"))]
         case .all:
             return platformModes.filter(hasHotSearch).compactMap { mode in
                 let list = items(mode, limit: Self.previewCount)
@@ -1012,15 +1028,19 @@ final class SearchViewController: UIViewController, SystemNavigationBarHiding {
         for mode in wanted {
             Task { [weak self] in
                 guard let self else { return }
-                var hot: [String] = []
+                var hot: [String]?
                 if self.store.usesMockData {
-                    hot = (try? await self.store.media().hotKeywords(for: mode)) ?? []
+                    hot = try? await self.store.media().hotKeywords(for: mode)
                 } else if let reply = try? await self.store.client().suggest(query: "", mode: mode) {
                     hot = reply.hot
                     self.store.updateRecentSearches(reply.recent)
                 }
                 self.hotLoading.remove(mode)
-                self.hotByMode[mode] = hot
+                // Only cache a real answer: a plugin still warming up must be retried
+                // on the next visit instead of showing "没有热搜榜" for the whole run.
+                if let hot {
+                    self.hotByMode[mode] = hot
+                }
                 if self.currentQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     self.rebuildSections()
                 }
@@ -1074,11 +1094,43 @@ final class SearchViewController: UIViewController, SystemNavigationBarHiding {
                     let found = try await self.store.aiSearch(prompt: query, in: mode)
                     guard !Task.isCancelled else { return }
                     self.aiAnswer = found.answer
-                    self.results = found.section.items.isEmpty ? [] : [found.section]
+                    if let lockedMode = self.lockedMode {
+                        let items = found.section.items.filter { $0.source == lockedMode }
+                        self.results = items.isEmpty ? [] : [SearchSectionData(
+                            id: found.section.id,
+                            source: lockedMode,
+                            title: found.section.title,
+                            items: items,
+                            errorMessage: found.section.errorMessage,
+                            errorCode: found.section.errorCode,
+                            nextCursor: found.section.nextCursor
+                        )]
+                    } else {
+                        self.results = found.section.items.isEmpty ? [] : [found.section]
+                    }
                 } else {
                     let sections = try await self.store.media().search(query: query, mode: mode, cursor: "")
                     guard !Task.isCancelled else { return }
-                    self.results = sections
+                    if let lockedMode = self.lockedMode {
+                        self.results = sections.compactMap { section in
+                            guard section.source == lockedMode else { return nil }
+                            let items = section.items.filter { $0.source == lockedMode }
+                            // All-foreign/empty with no error: drop it so the screen can
+                            // show the plain "没有找到" state instead of a bare header.
+                            guard !items.isEmpty || !section.errorMessage.isEmpty else { return nil }
+                            return SearchSectionData(
+                                id: section.id,
+                                source: section.source,
+                                title: section.title,
+                                items: items,
+                                errorMessage: section.errorMessage,
+                                errorCode: section.errorCode,
+                                nextCursor: section.nextCursor
+                            )
+                        }
+                    } else {
+                        self.results = sections
+                    }
                 }
             } catch {
                 guard !Task.isCancelled else { return }
@@ -1093,6 +1145,7 @@ final class SearchViewController: UIViewController, SystemNavigationBarHiding {
     /// The next page of one platform's results, in single-platform scope.
     private func loadMore(sectionId: String) {
         guard loadingMoreId == nil, let index = results.firstIndex(where: { $0.id == sectionId }) else { return }
+        if let lockedMode, results[index].source != lockedMode { return }
         let section = results[index]
         let expectedKind = Self.sectionKind(of: section)
         let query = submittedQuery
@@ -1107,9 +1160,12 @@ final class SearchViewController: UIViewController, SystemNavigationBarHiding {
                     ?? page.first { $0.source == section.source }
                 let seen = Set(self.results[current].items.map(\.id))
                 let old = self.results[current]
+                let appended = (more?.items ?? []).filter {
+                    !seen.contains($0.id) && (self.lockedMode == nil || $0.source == self.lockedMode)
+                }
                 self.results[current] = SearchSectionData(
                     id: old.id, source: old.source, title: old.title,
-                    items: old.items + (more?.items ?? []).filter { !seen.contains($0.id) },
+                    items: old.items + appended,
                     errorMessage: "", errorCode: "", nextCursor: more?.nextCursor ?? ""
                 )
             } catch {
@@ -1168,7 +1224,36 @@ final class SearchViewController: UIViewController, SystemNavigationBarHiding {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         loadViewIfNeeded()
+        unlockSearchTarget()
         applyQuery(trimmed, commitRecent: true)
+    }
+
+    /// Searches one platform only, entered from that platform's own browse page. The lock is
+    /// explicit state, not just the current chip: mode changes and stale platform lists cannot
+    /// silently turn this into an all-platform or another platform's search.
+    func openSearch(query: String, mode: ModeID) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        loadViewIfNeeded()
+        lockedMode = mode
+        target = .platform(mode)
+        selectedResultTab = .all
+        usesAISearch = false
+        aiControl.selectedSegmentIndex = 0
+        updateTargetControls()
+        updateResultTabControls()
+        loadHot(for: [mode])
+        applyQuery(trimmed, commitRecent: true)
+    }
+
+    /// Ordinary 搜索 entry (bottom tab, sidebar, shortcut) restores the platform chips. It does
+    /// not change the visible query or target by itself; the user chooses any new scope there.
+    func unlockSearchTarget() {
+        guard lockedMode != nil else { return }
+        lockedMode = nil
+        guard isViewLoaded else { return }
+        updateTargetControls()
+        rebuildSections()
     }
 
     private func applyQuery(_ keyword: String, commitRecent: Bool) {
@@ -1218,7 +1303,7 @@ final class SearchViewController: UIViewController, SystemNavigationBarHiding {
     /// Switching platform in the app points an unfinished search at the new platform; 全部 stays.
     @objc private func handleModeDidChange() {
         updateSearchPillChrome(focused: searchTextField.isFirstResponder)
-        guard target != .all else { return }
+        guard lockedMode == nil, target != .all else { return }
         selectTarget(.platform(store.activeMode), search: target.mode != store.activeMode)
     }
 
@@ -1226,7 +1311,7 @@ final class SearchViewController: UIViewController, SystemNavigationBarHiding {
     @objc private func handleSettingsDidChange() {
         let chips = platformStack.arrangedSubviews.count
         let hadAI = !aiControl.isHidden
-        guard chips != platformModes.count + 1 || hadAI != offersAISearch(target) else { return }
+        guard lockedMode != nil || chips != platformModes.count + 1 || hadAI != offersAISearch(target) else { return }
         updateTargetControls()
         rebuildSections()
     }
@@ -1462,11 +1547,11 @@ extension SearchViewController: UICollectionViewDataSource, UICollectionViewDele
                 for: indexPath
             ) as? ShelfSectionHeaderView else { return UICollectionReusableView() }
             if isPreview {
-                header.configure(title: "\(mode.label)热搜", actionTitle: "查看全部", accent: Theme.accent(for: mode)) { [weak self] in
+                header.configure(title: "\(Self.displayLabel(for: mode))热搜", actionTitle: "查看全部", accent: Theme.accent(for: mode)) { [weak self] in
                     self?.selectTarget(.platform(mode))
                 }
             } else {
-                header.configure(title: "热搜榜", subtitle: mode.label)
+                header.configure(title: "热搜榜", subtitle: Self.displayLabel(for: mode))
             }
             return header
 
