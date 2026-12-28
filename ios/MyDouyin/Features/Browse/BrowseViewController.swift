@@ -20,7 +20,7 @@ extension UINavigationController {
 /// (`抖音 推荐`, `TikTok For You`, `红果 刷剧`) with a Netflix & Apple TV inspired cinematic
 /// browse showcase across all 11 platforms.
 @MainActor
-final class BrowseViewController: UIViewController, SystemNavigationBarHiding {
+final class BrowseViewController: UIViewController, SystemNavigationBarHiding, UITextFieldDelegate {
 
     var prefersHiddenNavigationBar: Bool { true }
 
@@ -312,6 +312,19 @@ final class BrowseViewController: UIViewController, SystemNavigationBarHiding {
     private let browseSearchButton = FloatingHeaderActionButton()
     private let browseDMButton = FloatingHeaderActionButton()
     private var channelCollectionView: UICollectionView!
+    /// 影视剧集 / 懂片帝 only: a title field under the category tabs, scoped to the active mode.
+    private let titleSearchContainer = UIView()
+    private let titleSearchIconView = UIImageView()
+    private let titleSearchTextField = UITextField()
+    private let titleSearchClearButton = UIButton(type: .system)
+    private var titleSearchTopConstraint: NSLayoutConstraint?
+    private var titleSearchHeightConstraint: NSLayoutConstraint?
+    private var titleSearchBottomConstraint: NSLayoutConstraint?
+    private var titleSearchMode: ModeID?
+
+    static func showsTitleSearch(for mode: ModeID) -> Bool {
+        mode == .renren || mode == .tvbox || mode == .dongpian
+    }
 
     private var collectionView: UICollectionView!
     private let refreshControl = UIRefreshControl()
@@ -527,6 +540,7 @@ final class BrowseViewController: UIViewController, SystemNavigationBarHiding {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        titleSearchTextField.resignFirstResponder()
         isViewVisible = false
         mainShell?.setCleanScreenChromeHidden(false, animated: false)
         mainShell?.setImmersiveDarkChrome(false)
@@ -727,6 +741,53 @@ final class BrowseViewController: UIViewController, SystemNavigationBarHiding {
         channelCollectionView.translatesAutoresizingMaskIntoConstraints = false
         browseHeaderView.addSubview(channelCollectionView)
 
+        titleSearchContainer.backgroundColor = Theme.surface
+        titleSearchContainer.applyContinuousCorners(22)
+        titleSearchContainer.translatesAutoresizingMaskIntoConstraints = false
+        // Top-level, not inside browseHeaderView: 懂片帝's 短剧 channel is immersive and hides that
+        // header, but its category bar (and therefore this field under it) must stay reachable.
+        view.addSubview(titleSearchContainer)
+
+        let titleSearchIconCfg = UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
+        titleSearchIconView.image = UIImage(systemName: "magnifyingglass", withConfiguration: titleSearchIconCfg)
+        titleSearchIconView.tintColor = Theme.textSecondary
+        titleSearchIconView.translatesAutoresizingMaskIntoConstraints = false
+        titleSearchContainer.addSubview(titleSearchIconView)
+
+        titleSearchTextField.font = Theme.Font.body()
+        titleSearchTextField.textColor = Theme.textPrimary
+        titleSearchTextField.tintColor = Theme.accent(for: store.activeMode)
+        titleSearchTextField.returnKeyType = .search
+        titleSearchTextField.autocorrectionType = .no
+        titleSearchTextField.autocapitalizationType = .none
+        titleSearchTextField.clearButtonMode = .never
+        titleSearchTextField.delegate = self
+        titleSearchTextField.accessibilityIdentifier = "browse.titleSearchField"
+        titleSearchTextField.addTarget(self, action: #selector(titleSearchTextChanged), for: .editingChanged)
+        titleSearchTextField.translatesAutoresizingMaskIntoConstraints = false
+        titleSearchContainer.addSubview(titleSearchTextField)
+
+        let titleSearchClearCfg = UIImage.SymbolConfiguration(pointSize: 16, weight: .medium)
+        titleSearchClearButton.setImage(
+            UIImage(systemName: "xmark.circle.fill", withConfiguration: titleSearchClearCfg),
+            for: .normal
+        )
+        titleSearchClearButton.tintColor = Theme.textTertiary
+        titleSearchClearButton.isHidden = true
+        titleSearchClearButton.accessibilityIdentifier = "browse.titleSearchClearButton"
+        titleSearchClearButton.accessibilityLabel = "清空片名"
+        titleSearchClearButton.addTarget(self, action: #selector(didTapClearTitleSearch), for: .touchUpInside)
+        titleSearchClearButton.translatesAutoresizingMaskIntoConstraints = false
+        titleSearchContainer.addSubview(titleSearchClearButton)
+
+        titleSearchTopConstraint = titleSearchContainer.topAnchor.constraint(
+            equalTo: browseTopRow.bottomAnchor, constant: 0
+        )
+        titleSearchHeightConstraint = titleSearchContainer.heightAnchor.constraint(equalToConstant: 0)
+        titleSearchBottomConstraint = browseHeaderView.bottomAnchor.constraint(
+            equalTo: titleSearchContainer.bottomAnchor, constant: 0
+        )
+
         let scale = max(traitCollection.displayScale, 2.0)
 
         NSLayoutConstraint.activate([
@@ -754,8 +815,6 @@ final class BrowseViewController: UIViewController, SystemNavigationBarHiding {
             browseTopRow.trailingAnchor.constraint(equalTo: browseHeaderView.safeAreaLayoutGuide.trailingAnchor, constant: -Theme.Space.lg),
             browseTopRow.heightAnchor.constraint(equalToConstant: 44),
 
-            browseTopRow.bottomAnchor.constraint(equalTo: browseHeaderView.bottomAnchor),
-
             browseLeadingStack.leadingAnchor.constraint(equalTo: browseTopRow.leadingAnchor),
             browseLeadingStack.centerYAnchor.constraint(equalTo: browseTopRow.centerYAnchor),
 
@@ -768,11 +827,33 @@ final class BrowseViewController: UIViewController, SystemNavigationBarHiding {
             channelCollectionView.topAnchor.constraint(equalTo: browseTopRow.topAnchor),
             channelCollectionView.bottomAnchor.constraint(equalTo: browseTopRow.bottomAnchor),
 
+            titleSearchContainer.leadingAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: Theme.Space.lg
+            ),
+            titleSearchContainer.trailingAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -Theme.Space.lg
+            ),
+            titleSearchIconView.leadingAnchor.constraint(equalTo: titleSearchContainer.leadingAnchor, constant: 14),
+            titleSearchIconView.centerYAnchor.constraint(equalTo: titleSearchContainer.centerYAnchor),
+            titleSearchIconView.widthAnchor.constraint(equalToConstant: 18),
+            titleSearchIconView.heightAnchor.constraint(equalToConstant: 18),
+            titleSearchTextField.leadingAnchor.constraint(equalTo: titleSearchIconView.trailingAnchor, constant: 8),
+            titleSearchTextField.trailingAnchor.constraint(equalTo: titleSearchClearButton.leadingAnchor, constant: -2),
+            titleSearchTextField.topAnchor.constraint(equalTo: titleSearchContainer.topAnchor),
+            titleSearchTextField.bottomAnchor.constraint(equalTo: titleSearchContainer.bottomAnchor),
+            titleSearchClearButton.trailingAnchor.constraint(equalTo: titleSearchContainer.trailingAnchor, constant: -2),
+            titleSearchClearButton.centerYAnchor.constraint(equalTo: titleSearchContainer.centerYAnchor),
+            titleSearchClearButton.widthAnchor.constraint(equalToConstant: 44),
+            titleSearchClearButton.heightAnchor.constraint(equalToConstant: 44),
+
             browseHeaderHairline.leadingAnchor.constraint(equalTo: browseHeaderView.leadingAnchor),
             browseHeaderHairline.trailingAnchor.constraint(equalTo: browseHeaderView.trailingAnchor),
             browseHeaderHairline.bottomAnchor.constraint(equalTo: browseHeaderView.bottomAnchor),
             browseHeaderHairline.heightAnchor.constraint(equalToConstant: 1.0 / scale),
         ])
+        titleSearchTopConstraint?.isActive = true
+        titleSearchHeightConstraint?.isActive = true
+        titleSearchBottomConstraint?.isActive = true
 
         updateBrowseHeaderActions()
     }
@@ -795,6 +876,7 @@ final class BrowseViewController: UIViewController, SystemNavigationBarHiding {
     }
 
     private func updateBrowseHeaderActions() {
+        updateTitleSearchVisibility()
         switch store.activeMode {
         case .live:
             browseQuickActionButton.isHidden = false
@@ -813,6 +895,81 @@ final class BrowseViewController: UIViewController, SystemNavigationBarHiding {
                 browseQuickActionButton.isHidden = true
             }
         }
+    }
+
+    private func updateTitleSearchVisibility() {
+        let mode = store.activeMode
+        let shows = Self.showsTitleSearch(for: mode)
+        if titleSearchMode != mode {
+            if titleSearchMode != nil {
+                titleSearchTextField.text = ""
+                titleSearchClearButton.isHidden = true
+            }
+            titleSearchMode = mode
+        }
+        titleSearchContainer.isHidden = !shows
+        titleSearchTopConstraint?.constant = shows ? Theme.Space.sm : 0
+        titleSearchHeightConstraint?.constant = shows ? 44 : 0
+        titleSearchBottomConstraint?.constant = shows ? 10 : 0
+        titleSearchTextField.attributedPlaceholder = NSAttributedString(
+            string: "搜片名",
+            attributes: [.foregroundColor: Theme.textTertiary]
+        )
+        titleSearchTextField.accessibilityLabel = "在\(mode == .dongpian ? "懂片帝" : mode.label)搜片名"
+        titleSearchTextField.tintColor = Theme.accent(for: mode)
+        if !shows {
+            titleSearchTextField.resignFirstResponder()
+        }
+        updateTitleSearchChrome(focused: titleSearchTextField.isFirstResponder)
+        if shows {
+            view.bringSubviewToFront(titleSearchContainer)
+        }
+        view.setNeedsLayout()
+    }
+
+    private func updateTitleSearchChrome(focused: Bool) {
+        let scale = max(traitCollection.displayScale, 2.0)
+        titleSearchContainer.backgroundColor = Theme.surface
+        titleSearchContainer.layer.borderWidth = focused ? 1.5 : (1.0 / scale)
+        titleSearchContainer.layer.borderColor = focused
+            ? Theme.accent(for: store.activeMode).withAlphaComponent(0.65).resolvedColor(with: traitCollection).cgColor
+            : Theme.hairlineStrong.resolvedColor(with: traitCollection).cgColor
+        titleSearchIconView.tintColor = Theme.textSecondary
+        titleSearchClearButton.tintColor = Theme.textTertiary
+    }
+
+    @objc private func titleSearchTextChanged() {
+        titleSearchClearButton.isHidden = (titleSearchTextField.text ?? "").isEmpty
+    }
+
+    @objc private func didTapClearTitleSearch() {
+        titleSearchTextField.text = ""
+        titleSearchClearButton.isHidden = true
+        if !titleSearchContainer.isHidden {
+            titleSearchTextField.becomeFirstResponder()
+        }
+    }
+
+    func textFieldDidBeginEditing(_ textField: UITextField) {
+        guard textField === titleSearchTextField else { return }
+        updateTitleSearchChrome(focused: true)
+    }
+
+    func textFieldDidEndEditing(_ textField: UITextField) {
+        guard textField === titleSearchTextField else { return }
+        updateTitleSearchChrome(focused: false)
+    }
+
+    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        guard textField === titleSearchTextField else { return true }
+        let mode = store.activeMode
+        let query = (textField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.showsTitleSearch(for: mode), !query.isEmpty else { return true }
+        textField.text = query
+        titleSearchClearButton.isHidden = false
+        textField.resignFirstResponder()
+        router.openSearch(query: query, mode: mode)
+        return true
     }
 
     private func syncBrowseHeaderWithScroll(force: Bool = false) {
@@ -1002,6 +1159,7 @@ final class BrowseViewController: UIViewController, SystemNavigationBarHiding {
             immersiveChannelCollectionView.topAnchor.constraint(equalTo: immersiveTopBar.topAnchor),
             immersiveChannelCollectionView.bottomAnchor.constraint(equalTo: immersiveTopBar.bottomAnchor),
         ])
+        view.bringSubviewToFront(titleSearchContainer)
     }
 
     // MARK: - Main Feed Collection View
@@ -1017,6 +1175,7 @@ final class BrowseViewController: UIViewController, SystemNavigationBarHiding {
         collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
         collectionView.backgroundColor = Theme.canvas
         collectionView.contentInsetAdjustmentBehavior = .never
+        collectionView.keyboardDismissMode = .interactive
         collectionView.alwaysBounceVertical = true
         collectionView.dataSource = self
         collectionView.delegate = self
@@ -1518,6 +1677,10 @@ final class BrowseViewController: UIViewController, SystemNavigationBarHiding {
             immersiveTopBar.isHidden = false
             immersiveTopScrim.alpha = isEmbeddedCleanScreen ? 0 : 1
             immersiveTopBar.alpha = isEmbeddedCleanScreen ? 0 : 1
+            titleSearchContainer.alpha = isEmbeddedCleanScreen ? 0 : 1
+            if !isEmbeddedCleanScreen {
+                view.bringSubviewToFront(titleSearchContainer)
+            }
             view.backgroundColor = .black
 
             if let currentChannel, let key = currentFeedKey {
@@ -1550,6 +1713,8 @@ final class BrowseViewController: UIViewController, SystemNavigationBarHiding {
             immersiveTopBar.isHidden = true
             browseHeaderView.isHidden = false
             collectionView.isHidden = false
+            titleSearchContainer.alpha = 1
+            view.bringSubviewToFront(titleSearchContainer)
             let activeCanvas = mode.isTimelineLayout ? XTimelinePalette.canvas : Theme.canvas
             view.backgroundColor = activeCanvas
             collectionView.backgroundColor = activeCanvas
@@ -1856,9 +2021,13 @@ final class BrowseViewController: UIViewController, SystemNavigationBarHiding {
     private func applyEmbeddedCleanScreen(_ clean: Bool, animated: Bool) {
         isEmbeddedCleanScreen = clean
         mainShell?.setCleanScreenChromeHidden(clean && isShowingImmersiveSwipe, animated: animated)
+        if clean {
+            titleSearchTextField.resignFirstResponder()
+        }
         let updates = {
             self.immersiveTopBar.alpha = clean ? 0 : 1
             self.immersiveTopScrim.alpha = clean ? 0 : 1
+            self.titleSearchContainer.alpha = clean ? 0 : 1
         }
         if animated {
             UIView.animate(withDuration: 0.22, animations: updates)
