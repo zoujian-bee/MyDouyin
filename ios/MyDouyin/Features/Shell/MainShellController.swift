@@ -242,7 +242,15 @@ final class MainShellController: UIViewController {
         )
     }
 
-    func selectTab(_ tab: AppTab, triggerReselectAction: Bool = true) {
+    func selectTab(_ tab: AppTab, triggerReselectAction: Bool = true, preservingSearchScope: Bool = false) {
+        if tab == .search, !preservingSearchScope {
+            searchController?.unlockSearchTarget()
+        }
+        if tab == .search, preservingSearchScope {
+            // A fresh scoped title search must land on its results, not on a creator/detail
+            // page left pushed on the search stack from an earlier visit.
+            navControllers[AppTab.search.rawValue].popToRootViewController(animated: false)
+        }
         if selectedTab == tab {
             let wasAtRoot = activeNavigationController.viewControllers.count <= 1
             activeNavigationController.popToRootViewController(animated: true)
@@ -1289,6 +1297,9 @@ extension MainShellController: UITabBarControllerDelegate, UINavigationControlle
             pendingSameDiscoverTabAtRoot = false
             if selectedTab != tab {
                 cleanScreenChromeHidden = false
+            }
+            if tab == .search {
+                searchController?.unlockSearchTarget()
             }
             selectedTab = tab
             unifiedBottomDock.updateSelection(tab: tab, accent: Theme.accent(for: store.activeMode))
