@@ -13,13 +13,14 @@ final class SearchScreenOptimizationTests: XCTestCase {
 
     override func tearDown() {
         MockURLProtocol.reset()
+        ModeRegistry.shared.reset()
         super.tearDown()
     }
 
     // MARK: - 1. Compact Top Bar (No "搜索" Title Header)
 
     func testTopSearchTitleHeaderIsRemovedAndSearchBarSitsCompactlyAtTop() throws {
-        let (shell, _, window) = makeShell(mode: .douyin)
+        let (_, shell, _, window) = makeShell(mode: .douyin)
         shell.selectTab(.search)
         settle(shell)
 
@@ -190,6 +191,172 @@ final class SearchScreenOptimizationTests: XCTestCase {
         XCTAssertTrue(nav.topViewController is CreatorProfileViewController, "Tapping a user row must push CreatorProfileViewController")
     }
 
+    // MARK: - 4. 影视剧集 / 懂片帝 title search stays in the current platform
+
+    func testBrowseTitleSearchShowsOnlyForRenrenTVBoxAndDongpianAndLocksScope() throws {
+        ModeRegistry.shared.reset()
+        XCTAssertTrue(BrowseViewController.showsTitleSearch(for: .renren))
+        XCTAssertTrue(BrowseViewController.showsTitleSearch(for: .tvbox))
+        XCTAssertTrue(BrowseViewController.showsTitleSearch(for: .dongpian))
+        XCTAssertFalse(BrowseViewController.showsTitleSearch(for: .douyin))
+        XCTAssertFalse(BrowseViewController.showsTitleSearch(for: .bili))
+
+        let (store, shell, _, window) = makeShell(mode: .renren)
+        _ = window
+        let browse = try XCTUnwrap(shell.activeNavigationController.topViewController as? BrowseViewController)
+        let field = try XCTUnwrap(descendant(withId: "browse.titleSearchField", in: browse.view) as? UITextField)
+        let clear = try XCTUnwrap(descendant(withId: "browse.titleSearchClearButton", in: browse.view) as? UIButton)
+        settle(browse)
+        XCTAssertEqual(field.attributedPlaceholder?.string, "搜片名")
+        XCTAssertEqual(field.accessibilityLabel, "在人人视频搜片名")
+        XCTAssertEqual(field.returnKeyType, .search)
+        XCTAssertFalse(try XCTUnwrap(field.superview).isHidden)
+        XCTAssertEqual(try XCTUnwrap(field.superview).bounds.height, 44, accuracy: 0.5)
+        XCTAssertTrue(clear.isHidden)
+
+        // Empty / whitespace never leaves Discover.
+        field.text = "   "
+        XCTAssertTrue(browse.textFieldShouldReturn(field))
+        XCTAssertTrue(shell.activeNavigationController.topViewController is BrowseViewController)
+
+        // Clear button appears while typing and empties the field.
+        field.text = "三体"
+        field.sendActions(for: .editingChanged)
+        XCTAssertFalse(clear.isHidden)
+        clear.sendActions(for: .touchUpInside)
+        XCTAssertEqual(field.text, "")
+        XCTAssertTrue(clear.isHidden)
+
+        // Submit reuses SearchViewController, locked to 人人.
+        field.text = " 三体 "
+        XCTAssertTrue(browse.textFieldShouldReturn(field))
+        settle(shell)
+        let search = try XCTUnwrap(shell.activeNavigationController.topViewController as? SearchViewController)
+        XCTAssertEqual(search.targetMode, .renren)
+        XCTAssertTrue(search.isSearchTargetLocked)
+        let searchField = try XCTUnwrap(firstDescendant(ofType: UITextField.self, in: search.view))
+        XCTAssertEqual(searchField.text, "三体")
+        XCTAssertEqual(searchField.attributedPlaceholder?.string, "只搜人人视频")
+
+        // Returning to Discover keeps the typed title and browse page.
+        let searchNav = try XCTUnwrap(search.navigationController)
+        shell.selectTab(.discover)
+        settle(browse)
+        XCTAssertEqual(field.text, "三体")
+
+        // A detail page left pushed on the search stack must not cover fresh results.
+        searchNav.pushViewController(UIViewController(), animated: false)
+        XCTAssertTrue(browse.textFieldShouldReturn(field))
+        settle(shell)
+        XCTAssertTrue(shell.activeNavigationController.topViewController === search)
+        XCTAssertEqual(searchNav.viewControllers.count, 1)
+        XCTAssertTrue(search.isSearchTargetLocked)
+
+        // The ordinary bottom Search entry unlocks the scope again.
+        shell.selectTab(.discover)
+        shell.selectTab(.search)
+        settle(shell)
+        XCTAssertFalse(search.isSearchTargetLocked)
+        XCTAssertEqual(search.targetMode, .renren)
+        _ = store
+    }
+
+    func testBrowseTitleSearchClearsWhenSwitchingRenrenToTVBoxAndHidesElsewhere() throws {
+        ModeRegistry.shared.reset()
+        let (store, shell, _, window) = makeShell(mode: .renren)
+        _ = window
+        let browse = try XCTUnwrap(shell.activeNavigationController.topViewController as? BrowseViewController)
+        let field = try XCTUnwrap(descendant(withId: "browse.titleSearchField", in: browse.view) as? UITextField)
+        let clear = try XCTUnwrap(descendant(withId: "browse.titleSearchClearButton", in: browse.view) as? UIButton)
+        field.text = "旧片名"
+        field.sendActions(for: .editingChanged)
+        XCTAssertFalse(clear.isHidden)
+
+        store.selectMode(.tvbox)
+        settle(browse)
+        XCTAssertEqual(field.text, "", "a title typed for 人人 must not silently become a TVBox query")
+        XCTAssertTrue(clear.isHidden)
+        XCTAssertFalse(try XCTUnwrap(field.superview).isHidden)
+        XCTAssertEqual(field.accessibilityLabel, "在TVBox 影视搜片名")
+
+        store.selectMode(.dongpian)
+        settle(browse)
+        XCTAssertFalse(try XCTUnwrap(field.superview).isHidden)
+        XCTAssertEqual(field.accessibilityLabel, "在懂片帝搜片名")
+
+        store.selectMode(.douyin)
+        settle(browse)
+        XCTAssertTrue(try XCTUnwrap(field.superview).isHidden)
+        XCTAssertEqual(try XCTUnwrap(field.superview).bounds.height, 0, accuracy: 0.5)
+    }
+
+    func testScopedSearchRequestUsesOnlyLockedModeAndFiltersForeignSections() async throws {
+        ModeRegistry.shared.reset()
+        let (store, _, vc, window) = try makeCoreBackedSearch(mode: .douyin)
+        _ = window
+        MockURLProtocol.route(
+            "/api/v1/search/suggest", 200,
+            Data(#"{"suggestions":[],"hot":[],"recent":[]}"#.utf8)
+        )
+        MockURLProtocol.route("/api/v1/search", 200, Data(Self.scopedSearchJSON.utf8))
+
+        vc.openSearch(query: "三体", mode: .renren)
+        try await waitUntil("scoped renren search request") {
+            MockURLProtocol.captured(path: "/api/v1/search").count == 1
+        }
+        let request = try XCTUnwrap(MockURLProtocol.captured(path: "/api/v1/search").first?.request)
+        let queryItems = URLComponents(url: try XCTUnwrap(request.url), resolvingAgainstBaseURL: false)?.queryItems ?? []
+        XCTAssertEqual(queryItems.first { $0.name == "q" }?.value, "三体")
+        XCTAssertEqual(queryItems.first { $0.name == "mode" }?.value, "renren")
+        XCTAssertEqual(vc.targetMode, .renren)
+        XCTAssertTrue(vc.isSearchTargetLocked)
+
+        // Wait for the actual result cell, not the loading message (also 1 section/1 item).
+        try await waitUntil("renren result cell rendered") {
+            let labels = self.allVisibleLabels(in: vc.view).compactMap(\.text)
+            return labels.contains("三体") && !labels.contains("串台结果")
+        }
+        settle(vc)
+        let collection = try XCTUnwrap(firstDescendant(ofType: UICollectionView.self, in: vc.view))
+        XCTAssertEqual(collection.numberOfItems(inSection: 0), 1, "抖音 section/item must be filtered out")
+
+        // A later app-wide mode switch must not retarget or re-run this query elsewhere.
+        store.selectMode(.tvbox)
+        settle(vc)
+        XCTAssertEqual(vc.targetMode, .renren)
+        XCTAssertTrue(vc.isSearchTargetLocked)
+        XCTAssertEqual(MockURLProtocol.captured(path: "/api/v1/search").count, 1)
+
+        // Ordinary search entry unlocks the chips without changing the visible target/query.
+        vc.unlockSearchTarget()
+        XCTAssertFalse(vc.isSearchTargetLocked)
+        XCTAssertEqual(vc.targetMode, .renren)
+    }
+
+    private static let scopedSearchJSON = """
+    {
+      "sections": [
+        {
+          "source": "renren",
+          "kind": "video",
+          "label": "人人视频",
+          "items": [
+            {"source": "renren", "id": "rr-1", "title": "三体", "aspect": "3:4"},
+            {"source": "douyin", "id": "dy-foreign", "title": "串台结果", "aspect": "3:4"}
+          ]
+        },
+        {
+          "source": "douyin",
+          "kind": "video",
+          "label": "抖音",
+          "items": [
+            {"source": "douyin", "id": "dy-1", "title": "三体解说", "aspect": "9:16"}
+          ]
+        }
+      ]
+    }
+    """
+
     // MARK: - Assertions & Fixtures
 
     private func assertCompactFullWidthUserRows(
@@ -237,7 +404,7 @@ final class SearchScreenOptimizationTests: XCTestCase {
         }
     }
 
-    private func makeShell(mode: ModeID) -> (MainShellController, AppRouter, UIWindow) {
+    private func makeShell(mode: ModeID) -> (AppStore, MainShellController, AppRouter, UIWindow) {
         let suite = "SearchScreenOptimizationTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
@@ -260,7 +427,7 @@ final class SearchScreenOptimizationTests: XCTestCase {
             window.rootViewController = nil
         }
         settle(shell)
-        return (shell, router, window)
+        return (store, shell, router, window)
     }
 
     private func makeCoreBackedSearch(mode: ModeID) throws -> (AppStore, AppRouter, SearchViewController, UIWindow) {
