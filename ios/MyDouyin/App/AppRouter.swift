@@ -33,6 +33,8 @@ protocol AppRouting: AnyObject {
     /// The accounts & proxy page; with a mode, its login methods open right away.
     func openAccounts(highlighting mode: ModeID?, from presenter: UIViewController)
     func switchToSearchTab()
+    /// Opens the existing search results page with its target locked to one platform.
+    func openSearch(query: String, mode: ModeID)
     func switchToTab(_ tab: AppTab)
     func registerLongPlayer(_ player: LongPlayerViewController)
     func restoreLongPlayerFromPiP(_ player: LongPlayerViewController, completion: @escaping (Bool) -> Void)
@@ -311,6 +313,13 @@ final class AppRouter: AppRouting {
 
     func switchToSearchTab() {
         shell?.selectTab(.search)
+    }
+
+    func openSearch(query: String, mode: ModeID) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let shell else { return }
+        shell.searchController?.openSearch(query: trimmed, mode: mode)
+        shell.selectTab(.search, preservingSearchScope: true)
     }
 
     func switchToTab(_ tab: AppTab) {
